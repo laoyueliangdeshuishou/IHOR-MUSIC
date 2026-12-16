@@ -21,6 +21,8 @@ final class MusicPlayer: ObservableObject {
     private var failureObserver: NSObjectProtocol?
     private var itemStatusObservation: NSKeyValueObservation?
     var remotePlaybackRecovery: ((Track) -> Void)?
+    var remoteTrackResolver: ((Track) async throws -> URL)?
+    private var remoteResolveTask: Task<Void, Never>?
 
     private init() {
         configureAudioSession()
@@ -37,27 +39,27 @@ final class MusicPlayer: ObservableObject {
             queue = [track]
             queueIndex = 0
         }
-        start(track)
+        startOrResolve(track)
     }
 
     func replaceQueue(with tracks: [Track], startingAt index: Int = 0) {
         queue = tracks
         guard !tracks.isEmpty else { stop(); return }
         queueIndex = min(max(index, 0), tracks.count - 1)
-        start(tracks[queueIndex])
+        startOrResolve(tracks[queueIndex])
     }
 
     func playNext() {
         guard !queue.isEmpty else { return }
         queueIndex = (queueIndex + 1) % queue.count
-        start(queue[queueIndex])
+        startOrResolve(queue[queueIndex])
     }
 
     func playPrevious() {
         guard !queue.isEmpty else { return }
         if progress > 3 { seek(to: 0); return }
         queueIndex = (queueIndex - 1 + queue.count) % queue.count
-        start(queue[queueIndex])
+        startOrResolve(queue[queueIndex])
     }
 
     func togglePlayback() {
@@ -68,6 +70,8 @@ final class MusicPlayer: ObservableObject {
     }
 
     func stop() {
+        remoteResolveTask?.cancel()
+        remoteResolveTask = nil
         removeObservers()
         player?.pause()
         player = nil
@@ -81,6 +85,33 @@ final class MusicPlayer: ObservableObject {
     func seek(to value: Double) {
         player?.seek(to: CMTime(seconds: max(0, value), preferredTimescale: 600),
                      toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func startOrResolve(_ track: Track) {
+        remoteResolveTask?.cancel()
+        guard track.playbackURL == nil, track.neteaseTrackID != nil,
+              let resolver = remoteTrackResolver else {
+            start(track)
+            return
+        }
+        currentTrack = track
+        isPlaying = false
+        playbackErrorMessage = nil
+        progress = 0
+        duration = track.duration
+        let trackID = track.id
+        remoteResolveTask = Task { [weak self, weak track] in
+            do {
+                guard let track else { return }
+                let url = try await resolver(track)
+                guard !Task.isCancelled, let self, self.currentTrack?.id == trackID else { return }
+                track.remoteURLString = url.absoluteString
+                self.start(track)
+            } catch {
+                guard !Task.isCancelled, let self, self.currentTrack?.id == trackID else { return }
+                self.skipFailedRemoteTrack()
+            }
+        }
     }
 
     private func start(_ track: Track) {
