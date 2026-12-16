@@ -94,6 +94,7 @@ final class MusicPlayer: ObservableObject {
             start(track)
             return
         }
+        player?.pause()
         currentTrack = track
         isPlaying = false
         playbackErrorMessage = nil
