@@ -1,7 +1,7 @@
 import Foundation
 import AVFoundation
 
-struct ImportedTrack {
+struct ImportedTrack: Sendable {
     let fileName: String
     let title: String
     let artist: String
@@ -52,21 +52,38 @@ enum MusicLibrary {
             .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey
         ]), values.isUbiquitousItem == true,
            values.ubiquitousItemDownloadingStatus != .current {
-            try? FileManager.default.startDownloadingUbiquitousItem(at: sourceURL)
-            for _ in 0..<30 {
+            do {
+                try FileManager.default.startDownloadingUbiquitousItem(at: sourceURL)
+            } catch {
+                throw NSError(domain: "IHORMusic", code: 5,
+                    userInfo: [NSLocalizedDescriptionKey: "The selected iCloud file could not start downloading: \(error.localizedDescription)"])
+            }
+            var isCurrent = false
+            for _ in 0..<60 {
                 try Task.checkCancellation()
                 let status = try? sourceURL.resourceValues(
                     forKeys: [.ubiquitousItemDownloadingStatusKey]
                 ).ubiquitousItemDownloadingStatus
-                if status == .current { break }
+                if status == .current { isCurrent = true; break }
                 try await Task.sleep(for: .seconds(1))
+            }
+            if !isCurrent {
+                let status = try? sourceURL.resourceValues(
+                    forKeys: [.ubiquitousItemDownloadingStatusKey]
+                ).ubiquitousItemDownloadingStatus
+                guard status == .current else {
+                    throw NSError(domain: "IHORMusic", code: 6,
+                        userInfo: [NSLocalizedDescriptionKey: "The selected iCloud audio file is still downloading. Please wait for it to finish, then import it again."])
+                }
             }
         }
 
         var coordinationError: NSError?
         var copyError: Error?
+        var didCoordinateRead = false
         let coordinator = NSFileCoordinator(filePresenter: nil)
         coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinationError) { coordinatedURL in
+            didCoordinateRead = true
             do {
                 try FileManager.default.copyItem(at: coordinatedURL, to: destination)
             } catch {
@@ -79,6 +96,10 @@ enum MusicLibrary {
             }
         }
         if let coordinationError { throw coordinationError }
+        guard didCoordinateRead else {
+            throw NSError(domain: "IHORMusic", code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "iOS did not grant access to read the selected file. Please select it again from the Files app."])
+        }
         if let copyError { throw copyError }
         guard FileManager.default.fileExists(atPath: destination.path) else {
             throw NSError(domain: "IHORMusic", code: 4,

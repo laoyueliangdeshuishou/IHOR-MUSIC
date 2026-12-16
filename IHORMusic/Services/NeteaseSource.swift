@@ -62,7 +62,7 @@ protocol MusicSource: Sendable {
 }
 
 enum NeteaseError: LocalizedError {
-    case notLoggedIn, verificationRequired, unavailable, rateLimited, network, invalidResponse, missingStream
+    case notLoggedIn, verificationRequired, unavailable, rateLimited, network, invalidResponse, missingStream, accountVerificationFailed
     var errorDescription: String? {
         switch self {
         case .notLoggedIn: return "网易云登录状态已失效，请重新扫码登录。"
@@ -72,6 +72,7 @@ enum NeteaseError: LocalizedError {
         case .network: return "网络连接失败，请检查网络后重试。"
         case .invalidResponse: return "网易云返回的数据格式暂时无法识别。"
         case .missingStream: return "当前歌曲没有可用的在线播放地址。"
+        case .accountVerificationFailed: return "网易云已完成扫码授权，但账号资料接口没有返回有效用户信息。请稍后重试。"
         }
     }
 }
@@ -392,6 +393,22 @@ actor NeteaseSource: MusicSource {
         }
     }
 
+    private func cookieString(from value: Any?) -> String? {
+        if let string = value as? String, !string.isEmpty { return string }
+        if let values = value as? [String], !values.isEmpty { return values.joined(separator: "; ") }
+        if let values = value as? [String: String], !values.isEmpty {
+            return values.keys.sorted().map { "\($0)=\(values[$0] ?? "")" }.joined(separator: "; ")
+        }
+        if let values = value as? [String: Any], !values.isEmpty {
+            let pairs = values.keys.sorted().compactMap { key -> String? in
+                guard let value = values[key] as? String else { return nil }
+                return "\(key)=\(value)"
+            }
+            return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
+        }
+        return nil
+    }
+
     func createQRCode() async throws -> NeteaseQRPayload {
         let path = NeteaseAPIEndpoints.qrKey
         let backend = path.replacingOccurrences(of: "/eapi", with: "/api")
@@ -413,10 +430,10 @@ actor NeteaseSource: MusicSource {
         case 802: return .scanned
         case 803:
             let data = json["data"] as? [String: Any] ?? [:]
-            let bodyCookie = json["cookie"] as? String
-                ?? json["cookies"] as? String
-                ?? data["cookie"] as? String
-                ?? data["cookies"] as? String
+            let bodyCookie = cookieString(from: json["cookie"])
+                ?? cookieString(from: json["cookies"])
+                ?? cookieString(from: data["cookie"])
+                ?? cookieString(from: data["cookies"])
             // The QR response body carries the full login token. Response headers can
             // contain only auxiliary cookies, so merge them without losing MUSIC_U.
             // Never let a previously saved MUSIC_U make a new QR login appear successful.
@@ -436,28 +453,65 @@ actor NeteaseSource: MusicSource {
             throw NeteaseError.notLoggedIn
         }
 
-        // Use the dedicated login-status endpoint first. The EAPI user-info endpoint
-        // remains as a fallback because NetEase changes availability between clients.
+        var diagnostics: [String] = []
+
+        // Keep the documented encrypted login-status route as the primary check.
         do {
             let (status, _) = try await client.weapi(
                 NeteaseAPIEndpoints.loginStatus, parameters: [:], cookie: saved
             )
             if let account = Self.account(from: status) { return account }
+            diagnostics.append("weapi login-status returned no usable user ID (keys: \(status.keys.sorted().joined(separator: ",")))")
         } catch {
-            // Try the account endpoint below; retain the first failure for diagnostics.
+            diagnostics.append("weapi login-status failed: \(Self.safeDiagnostic(for: error))")
         }
 
-        let path = NeteaseAPIEndpoints.account
-        let (json, _) = try await client.eapi(
-            path,
-            backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-            parameters: [:],
-            cookie: saved
-        )
-        guard let account = Self.account(from: json) else {
-            throw NeteaseError.notLoggedIn
+        // NetEase clients also expose account data through these non-encrypted GET routes.
+        for path in ["/api/w/nuser/account/get", "/api/nuser/account/get"] {
+            do {
+                let (json, _) = try await client.plainGet(path, cookie: saved)
+                if let account = Self.account(from: json) { return account }
+                diagnostics.append("\(path) returned no usable user ID (keys: \(json.keys.sorted().joined(separator: ",")))")
+            } catch {
+                diagnostics.append("\(path) failed: \(Self.safeDiagnostic(for: error))")
+            }
         }
-        return account
+
+        // Retain the EAPI account-info route as a final compatibility fallback.
+        do {
+            let path = NeteaseAPIEndpoints.account
+            let (json, _) = try await client.eapi(
+                path,
+                backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+                parameters: [:],
+                cookie: saved
+            )
+            if let account = Self.account(from: json) { return account }
+            diagnostics.append("\(path) returned no usable user ID (keys: \(json.keys.sorted().joined(separator: ",")))")
+        } catch {
+            diagnostics.append("EAPI account-info failed: \(Self.safeDiagnostic(for: error))")
+        }
+
+        // Diagnostics contain endpoint names and error classes only—never cookie values.
+        print("[NetEase] account verification failed: \(diagnostics.joined(separator: " | "))")
+        throw NeteaseError.accountVerificationFailed
+    }
+
+    private static func safeDiagnostic(for error: Error) -> String {
+        if let error = error as? NeteaseError {
+            switch error {
+            case .notLoggedIn: return "not-logged-in"
+            case .verificationRequired: return "verification-required"
+            case .unavailable: return "endpoint-unavailable"
+            case .rateLimited: return "rate-limited"
+            case .network: return "network-error"
+            case .invalidResponse: return "invalid-response"
+            case .missingStream: return "missing-stream"
+            case .accountVerificationFailed: return "account-verification-failed"
+            }
+        }
+        if let error = error as? URLError { return "url-error-\(error.code.rawValue)" }
+        return String(describing: type(of: error))
     }
 
     private static func account(from json: [String: Any]) -> NeteaseAccount? {
@@ -466,15 +520,35 @@ actor NeteaseSource: MusicSource {
             ?? data["account"] as? [String: Any] ?? [:]
         let profile = json["profile"] as? [String: Any]
             ?? data["profile"] as? [String: Any] ?? [:]
-        let rawUserID = profile["userId"] ?? account["id"] ?? account["userId"]
-            ?? data["userId"] ?? json["userId"]
-        let userID = (rawUserID as? NSNumber)?.intValue
-            ?? (rawUserID as? String).flatMap { Int($0) }
-        guard let userID, userID > 0 else { return nil }
-        let nickname = profile["nickname"] as? String
-            ?? data["nickname"] as? String ?? account["nickname"] as? String
+        let user = json["user"] as? [String: Any]
+            ?? data["user"] as? [String: Any] ?? [:]
+        let userIDKeys = ["userId", "user_id", "id", "uid"]
+        let userIDContainers = [profile, account, user, data, json]
+        var rawUserID: Any?
+        for container in userIDContainers {
+            for key in userIDKeys {
+                if let value = container[key] {
+                    rawUserID = value
+                    break
+                }
+            }
+            if rawUserID != nil { break }
+        }
+
+        var userID: Int?
+        if let number = rawUserID as? NSNumber {
+            userID = number.intValue
+        } else if let string = rawUserID as? String {
+            userID = Int(string)
+        }
+        guard let validUserID = userID, validUserID > 0 else { return nil }
+
+        let nickname = (profile["nickname"] as? String)
+            ?? (user["nickname"] as? String)
+            ?? (data["nickname"] as? String)
+            ?? (account["nickname"] as? String)
             ?? "网易云用户"
-        return NeteaseAccount(userID: userID, nickname: nickname)
+        return NeteaseAccount(userID: validUserID, nickname: nickname)
     }
 
     func clearLogin() { SecureStore.delete(account: cookieAccount) }

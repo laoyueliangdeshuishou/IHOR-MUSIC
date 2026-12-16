@@ -205,6 +205,8 @@ struct LibraryView: View {
     @EnvironmentObject private var player: MusicPlayer
     @Query(sort: \Track.dateAdded, order: .reverse) private var tracks: [Track]
     @State private var importing = false
+    @State private var isImportingFiles = false
+    @State private var importProgress = ""
     @State private var importError: String?
     @State private var query = ""
 
@@ -220,6 +222,16 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             List {
+                if isImportingFiles {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(importProgress.isEmpty ? "正在导入音乐…" : importProgress)
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                }
                 if filteredTracks.isEmpty {
                     ContentUnavailableView("No music yet", systemImage: "music.note.list",
                         description: Text("Import audio files stored on your iPhone, or add a direct stream URL."))
@@ -240,80 +252,112 @@ struct LibraryView: View {
             .navigationTitle("Your Library").searchable(text: $query, prompt: "Songs, artists, albums")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { importing = true } label: { Image(systemName: "plus.circle.fill").font(.title2) }
+                    Button { importing = true } label: {
+                        if isImportingFiles {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "plus.circle.fill").font(.title2)
+                        }
+                    }
+                    .disabled(isImportingFiles)
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .aiff], allowsMultipleSelection: true, onCompletion: handleImport)
+            .fileImporter(
+                isPresented: $importing,
+                allowedContentTypes: supportedAudioTypes,
+                allowsMultipleSelection: true
+            ) { result in
+                handleImport(result)
+            }
             .alert("Import issue", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
                 Button("OK", role: .cancel) { importError = nil }
             } message: { Text(importError ?? "") }
         }
     }
 
+    private var supportedAudioTypes: [UTType] {
+        var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff]
+        if let flac = UTType(filenameExtension: "flac") {
+            types.append(flac)
+        }
+        return types
+    }
+
     private func handleImport(_ result: Result<[URL], Error>) {
-        let urls: [URL]
-        do {
-            urls = try result.get()
-        } catch {
-            importError = error.localizedDescription
+        switch result {
+        case .failure(let error):
+            importError = "文件选择失败：\(error.localizedDescription)"
             return
-        }
-
-        // Start security-scoped access synchronously in the document-picker callback.
-        // Keep every scope alive until copying and metadata extraction have completed.
-        let scopedURLs = urls.map { url in
-            (url: url, accessStarted: url.startAccessingSecurityScopedResource())
-        }
-
-        Task { @MainActor in
-            defer {
-                for item in scopedURLs where item.accessStarted {
-                    item.url.stopAccessingSecurityScopedResource()
-                }
-            }
-
-            var importedTracks: [Track] = []
-            var failures: [String] = []
-
-            for item in scopedURLs {
-                do {
-                    let imported = try await MusicLibrary.importFile(
-                        from: item.url,
-                        securityScopeAlreadyAccessed: true
-                    )
-                    let track = Track(
-                        title: imported.title,
-                        artist: imported.artist,
-                        album: imported.album,
-                        fileName: imported.fileName,
-                        duration: imported.duration,
-                        artworkFileName: imported.artworkFileName
-                    )
-                    context.insert(track)
-                    importedTracks.append(track)
-                } catch {
-                    failures.append("\(item.url.lastPathComponent): \(error.localizedDescription)")
-                }
-            }
-
-            do {
-                try context.save()
-            } catch {
-                for track in importedTracks {
-                    MusicLibrary.removeFiles(for: track)
-                    context.delete(track)
-                }
-                importError = "Files were copied, but the music library could not be saved: \(error.localizedDescription)"
+        case .success(let urls):
+            guard !urls.isEmpty else {
+                importError = "没有选择任何音频文件。"
                 return
             }
+            guard !isImportingFiles else { return }
 
-            if !failures.isEmpty {
-                let summary = importedTracks.isEmpty
-                    ? "No files were imported."
-                    : "Imported \(importedTracks.count) file(s)."
-                importError = summary + "\n" + failures.prefix(3).joined(separator: "\n")
-            } else if importedTracks.isEmpty {
-                importError = "No audio files were selected."
+            // Start access while still inside the document-picker completion callback.
+            // Pass the actual result so a failed start is retried by MusicLibrary.
+            let scopedURLs = urls.map { url in
+                (url: url, accessStarted: url.startAccessingSecurityScopedResource())
+            }
+            isImportingFiles = true
+            importProgress = "准备导入 \(urls.count) 个文件…"
+
+            Task { @MainActor in
+                defer {
+                    for item in scopedURLs where item.accessStarted {
+                        item.url.stopAccessingSecurityScopedResource()
+                    }
+                    isImportingFiles = false
+                    importProgress = ""
+                }
+
+                var importedTracks: [Track] = []
+                var failures: [String] = []
+
+                for (index, item) in scopedURLs.enumerated() {
+                    importProgress = "正在导入 \(index + 1)/\(scopedURLs.count)：\(item.url.lastPathComponent)"
+                    do {
+                        let imported = try await Task.detached(priority: .userInitiated) {
+                            try await MusicLibrary.importFile(
+                                from: item.url,
+                                securityScopeAlreadyAccessed: item.accessStarted
+                            )
+                        }.value
+                        let track = Track(
+                            title: imported.title,
+                            artist: imported.artist,
+                            album: imported.album,
+                            fileName: imported.fileName,
+                            duration: imported.duration,
+                            artworkFileName: imported.artworkFileName
+                        )
+                        context.insert(track)
+                        importedTracks.append(track)
+                    } catch {
+                        failures.append("\(item.url.lastPathComponent)：\(error.localizedDescription)")
+                    }
+                }
+
+                do {
+                    try context.save()
+                } catch {
+                    for track in importedTracks {
+                        MusicLibrary.removeFiles(for: track)
+                        context.delete(track)
+                    }
+                    importError = "文件已复制，但音乐库保存失败：\(error.localizedDescription)"
+                    return
+                }
+
+                if !failures.isEmpty {
+                    let summary = importedTracks.isEmpty
+                        ? "没有文件成功导入。"
+                        : "成功导入 \(importedTracks.count) 个文件。"
+                    importError = summary + "\n" + failures.prefix(5).joined(separator: "\n")
+                } else {
+                    importError = "成功导入 \(importedTracks.count) 个音乐文件。"
+                }
             }
         }
     }
