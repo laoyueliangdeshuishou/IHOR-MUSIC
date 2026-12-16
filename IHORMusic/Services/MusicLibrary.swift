@@ -33,14 +33,14 @@ enum MusicLibrary {
         let access = sourceURL.startAccessingSecurityScopedResource()
         defer { if access { sourceURL.stopAccessingSecurityScopedResource() } }
 
-        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
-            throw NSError(domain: "IHORMusic", code: 4,
-                          userInfo: [NSLocalizedDescriptionKey: "The selected audio file is unavailable. Download it in Files and try again."])
-        }
-
         let fileName = UUID().uuidString + "-" + sourceURL.lastPathComponent
         let destination = musicDirectory.appendingPathComponent(fileName)
         try FileManager.default.createDirectory(at: musicDirectory, withIntermediateDirectories: true)
+
+        var keepImportedFile = false
+        defer {
+            if !keepImportedFile { try? FileManager.default.removeItem(at: destination) }
+        }
 
         var coordinationError: NSError?
         var copyError: Error?
@@ -54,9 +54,24 @@ enum MusicLibrary {
         }
         if let coordinationError { throw coordinationError }
         if let copyError { throw copyError }
+        guard FileManager.default.fileExists(atPath: destination.path) else {
+            throw NSError(domain: "IHORMusic", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "The selected audio file could not be copied from Files. Please try again."])
+        }
+        let copiedAttributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+        guard let copiedSize = copiedAttributes[.size] as? NSNumber, copiedSize.intValue > 0 else {
+            throw NSError(domain: "IHORMusic", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "The selected audio file is empty or unavailable."])
+        }
 
         let asset = AVURLAsset(url: destination)
-        let isPlayable = (try? await asset.load(.isPlayable)) ?? true
+        let isPlayable: Bool
+        do {
+            isPlayable = try await asset.load(.isPlayable)
+        } catch {
+            throw NSError(domain: "IHORMusic", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: "Unable to read this audio file. Try importing the MP3 again."])
+        }
         guard isPlayable else {
             try? FileManager.default.removeItem(at: destination)
             throw NSError(domain: "IHORMusic", code: 5,
@@ -82,6 +97,7 @@ enum MusicLibrary {
             }
         }
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        keepImportedFile = true
         return ImportedTrack(
             fileName: fileName,
             title: (cleanTitle?.isEmpty == false ? cleanTitle! : sourceURL.deletingPathExtension().lastPathComponent),

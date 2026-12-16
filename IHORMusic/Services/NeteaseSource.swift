@@ -337,6 +337,27 @@ actor NeteaseSource: MusicSource {
 
     private func cookie() -> String? { SecureStore.get(account: cookieAccount) }
 
+    private func mergeCookies(_ values: [String?]) -> String? {
+        var merged: [String: String] = [:]
+        for value in values.compactMap({ $0 }) {
+            for component in value.split(separator: ";") {
+                let pair = component.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard pair.count == 2 else { continue }
+                let name = pair[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let cookieValue = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { merged[name] = cookieValue }
+            }
+        }
+        guard !merged.isEmpty else { return nil }
+        return merged.keys.sorted().map { "\($0)=\(merged[$0] ?? "")" }.joined(separator: "; ")
+    }
+
+    private func hasMusicCookie(_ value: String) -> Bool {
+        value.split(separator: ";").contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("MUSIC_U=")
+        }
+    }
+
     func createQRCode() async throws -> NeteaseQRPayload {
         let path = NeteaseAPIEndpoints.qrKey
         let backend = path.replacingOccurrences(of: "/eapi", with: "/api")
@@ -351,16 +372,23 @@ actor NeteaseSource: MusicSource {
         let backend = path.replacingOccurrences(of: "/eapi", with: "/api")
         let (json, responseCookie) = try await client.eapi(path, backendPath: backend,
             parameters: ["key": key, "type": 1])
-        let code = (json["code"] as? NSNumber)?.intValue ?? 0
+        let code = (json["code"] as? NSNumber)?.intValue ?? Int(json["code"] as? String ?? "") ?? 0
         switch code {
         case 800: return .expired
         case 801: return .waiting
         case 802: return .scanned
         case 803:
-            let finalCookie = responseCookie
-                ?? (json["cookie"] as? String)
-                ?? ((json["data"] as? [String: Any])?["cookie"] as? String)
-            guard let finalCookie, !finalCookie.isEmpty else { throw NeteaseError.invalidResponse }
+            let data = json["data"] as? [String: Any] ?? [:]
+            let bodyCookie = json["cookie"] as? String
+                ?? json["cookies"] as? String
+                ?? data["cookie"] as? String
+                ?? data["cookies"] as? String
+            // The QR response body carries the full login token. Response headers can
+            // contain only auxiliary cookies, so merge them without losing MUSIC_U.
+            guard let finalCookie = mergeCookies([cookie(), responseCookie, bodyCookie]),
+                  hasMusicCookie(finalCookie) else {
+                throw NeteaseError.invalidResponse
+            }
             try SecureStore.set(finalCookie, account: cookieAccount)
             return .success(cookie: finalCookie)
         default: throw NeteaseError.invalidResponse
@@ -368,16 +396,18 @@ actor NeteaseSource: MusicSource {
     }
 
     func validateLogin() async throws -> NeteaseAccount {
-        guard let saved = cookie(), !saved.isEmpty else { throw NeteaseError.notLoggedIn }
+        guard let saved = cookie(), hasMusicCookie(saved) else { throw NeteaseError.notLoggedIn }
         let path = NeteaseAPIEndpoints.account
         let (json, _) = try await client.eapi(path, backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
                                                parameters: [:], cookie: saved)
-        let profile = json["profile"] as? [String: Any] ?? (json["data"] as? [String: Any])?["profile"] as? [String: Any] ?? [:]
-        let account = json["account"] as? [String: Any] ?? (json["data"] as? [String: Any])?["account"] as? [String: Any] ?? [:]
-        guard let uid = (profile["userId"] as? NSNumber)?.intValue ?? (account["id"] as? NSNumber)?.intValue else {
-            throw NeteaseError.notLoggedIn
-        }
-        return NeteaseAccount(userID: uid, nickname: profile["nickname"] as? String ?? "网易云用户")
+        let data = json["data"] as? [String: Any] ?? [:]
+        let profile = json["profile"] as? [String: Any] ?? data["profile"] as? [String: Any] ?? data
+        let account = json["account"] as? [String: Any] ?? data["account"] as? [String: Any] ?? [:]
+        let rawUserID = profile["userId"] ?? account["id"] ?? account["userId"] ?? data["userId"] ?? json["userId"]
+        let userID = (rawUserID as? NSNumber)?.intValue ?? (rawUserID as? String).flatMap { Int($0) }
+        guard let userID, userID > 0 else { throw NeteaseError.notLoggedIn }
+        let nickname = profile["nickname"] as? String ?? data["nickname"] as? String ?? "网易云用户"
+        return NeteaseAccount(userID: userID, nickname: nickname)
     }
 
     func clearLogin() { SecureStore.delete(account: cookieAccount) }
@@ -567,8 +597,29 @@ final class NeteaseLoginModel: ObservableObject {
                         qrPayload = nil
                         return
                     case .success:
-                        account = try await source.validateLogin()
+                        statusText = "授权成功，正在验证账号…"
+                        var verifiedAccount: NeteaseAccount?
+                        var validationError: Error?
+                        for attempt in 0..<3 {
+                            do {
+                                verifiedAccount = try await source.validateLogin()
+                                break
+                            } catch is CancellationError {
+                                return
+                            } catch {
+                                validationError = error
+                                if attempt < 2 { try await Task.sleep(for: .seconds(1)) }
+                            }
+                        }
+                        guard let verifiedAccount else {
+                            statusText = "授权成功，但账号验证失败"
+                            errorMessage = validationError?.localizedDescription ?? NeteaseError.notLoggedIn.localizedDescription
+                            qrPayload = nil
+                            return
+                        }
+                        account = verifiedAccount
                         statusText = "登录成功"
+                        errorMessage = nil
                         qrPayload = nil
                         return
                     }

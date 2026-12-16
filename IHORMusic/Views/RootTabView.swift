@@ -23,22 +23,28 @@ struct RootTabView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            DiscoverView().tabItem { Label("Discover", systemImage: "sparkles") }.tag(0)
-            OnlineSearchView().tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(4)
-            LibraryView().tabItem { Label("Library", systemImage: "square.stack.3d.up") }.tag(1)
-            PlayerHomeView().tabItem { Label("Player", systemImage: "waveform") }.tag(2)
-            SettingsView().tabItem { Label("Settings", systemImage: "slider.horizontal.3") }.tag(3)
+            tabContent(DiscoverView()).tabItem { Label("Discover", systemImage: "sparkles") }.tag(0)
+            tabContent(OnlineSearchView()).tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(4)
+            tabContent(LibraryView()).tabItem { Label("Library", systemImage: "square.stack.3d.up") }.tag(1)
+            tabContent(PlayerHomeView()).tabItem { Label("Player", systemImage: "waveform") }.tag(2)
+            tabContent(SettingsView()).tabItem { Label("Settings", systemImage: "slider.horizontal.3") }.tag(3)
         }
         .tint(.white)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if player.currentTrack != nil && selectedTab != 2 {
-                MiniPlayerView { showingNowPlaying = true }
-                    .padding(.horizontal, 14).padding(.bottom, 4)
-            }
-        }
         .sheet(isPresented: $showingNowPlaying) { NowPlayingView() }
         .environment(\.locale, AppLanguage.locale(for: appLanguage))
         .preferredColorScheme(.dark)
+    }
+
+    private func tabContent<Content: View>(_ content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if player.currentTrack != nil && selectedTab != 2 {
+                MiniPlayerView { showingNowPlaying = true }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .background(IHORPalette.background.opacity(0.98))
+            }
+        }
     }
 }
 
