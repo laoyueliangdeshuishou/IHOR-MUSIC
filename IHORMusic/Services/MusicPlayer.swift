@@ -10,30 +10,49 @@ final class MusicPlayer: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published private(set) var progress: Double = 0
     @Published private(set) var duration: Double = 0
+    @Published private(set) var queue: [Track] = []
+    @Published private(set) var queueIndex = 0
 
     private var player: AVPlayer?
     private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
 
     private init() {
         configureAudioSession()
         configureRemoteCommands()
     }
 
-    func play(_ track: Track) {
-        guard FileManager.default.fileExists(atPath: track.fileURL.path) else { return }
-        if let timeObserver, let player {
-            player.removeTimeObserver(timeObserver)
-            self.timeObserver = nil
+    func play(_ track: Track, from tracks: [Track]? = nil) {
+        if let tracks, !tracks.isEmpty {
+            queue = tracks
+            queueIndex = tracks.firstIndex(where: { $0.id == track.id }) ?? 0
+        } else if let index = queue.firstIndex(where: { $0.id == track.id }) {
+            queueIndex = index
+        } else {
+            queue = [track]
+            queueIndex = 0
         }
-        currentTrack = track
-        progress = 0
-        duration = track.duration
-        let item = AVPlayerItem(url: track.fileURL)
-        player = AVPlayer(playerItem: item)
-        player?.play()
-        isPlaying = true
-        updateNowPlaying()
-        addTimeObserver()
+        start(track)
+    }
+
+    func replaceQueue(with tracks: [Track], startingAt index: Int = 0) {
+        queue = tracks
+        guard !tracks.isEmpty else { stop(); return }
+        queueIndex = min(max(index, 0), tracks.count - 1)
+        start(tracks[queueIndex])
+    }
+
+    func playNext() {
+        guard !queue.isEmpty else { return }
+        queueIndex = (queueIndex + 1) % queue.count
+        start(queue[queueIndex])
+    }
+
+    func playPrevious() {
+        guard !queue.isEmpty else { return }
+        if progress > 3 { seek(to: 0); return }
+        queueIndex = (queueIndex - 1 + queue.count) % queue.count
+        start(queue[queueIndex])
     }
 
     func togglePlayback() {
@@ -43,18 +62,59 @@ final class MusicPlayer: ObservableObject {
         updateNowPlaying()
     }
 
+    func stop() {
+        removeObservers()
+        player?.pause()
+        player = nil
+        currentTrack = nil
+        isPlaying = false
+        progress = 0
+        duration = 0
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
     func seek(to value: Double) {
-        let target = CMTime(seconds: max(0, value), preferredTimescale: 600)
-        player?.seek(to: target)
+        player?.seek(to: CMTime(seconds: max(0, value), preferredTimescale: 600),
+                     toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func start(_ track: Track) {
+        guard let url = track.playbackURL else { return }
+        removeObservers()
+        currentTrack = track
+        progress = 0
+        duration = track.duration
+        track.lastPlayedAt = .now
+        track.playCount += 1
+        let item = AVPlayerItem(url: url)
+        if player == nil { player = AVPlayer() }
+        player?.replaceCurrentItem(with: item)
+        player?.play()
+        isPlaying = true
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
+            object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.playNext() }
+            }
+        addTimeObserver()
+        updateNowPlaying()
+    }
+
+    private func removeObservers() {
+        if let timeObserver, let player {
+            player.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
     }
 
     private func configureAudioSession() {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
             try AVAudioSession.sharedInstance().setActive(true)
-        } catch {
-            print("Audio session setup failed: \(error)")
-        }
+        } catch { print("Audio session setup failed: \(error)") }
     }
 
     private func configureRemoteCommands() {
@@ -71,18 +131,28 @@ final class MusicPlayer: ObservableObject {
             Task { @MainActor in self?.togglePlayback() }
             return .success
         }
+        commands.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.playNext() }
+            return .success
+        }
+        commands.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.playPrevious() }
+            return .success
+        }
     }
 
     private func addTimeObserver() {
-        timeObserver = player?.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
-            Task { @MainActor in
-                self?.progress = time.seconds.isFinite ? time.seconds : 0
-                if let seconds = self?.player?.currentItem?.duration.seconds, seconds.isFinite, seconds > 0 {
-                    self?.duration = seconds
+        timeObserver = player?.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.35, preferredTimescale: 600),
+            queue: .main) { [weak self] time in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.progress = time.seconds.isFinite ? max(0, time.seconds) : 0
+                    if let seconds = self.player?.currentItem?.duration.seconds, seconds.isFinite, seconds > 0 {
+                        self.duration = seconds
+                    }
+                    self.updateNowPlaying()
                 }
-                self?.updateNowPlaying()
             }
-        }
     }
 
     private func updateNowPlaying() {

@@ -14,21 +14,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Select Xcode
         run: |
           XCODE_PATH=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)
           if [ -n "$XCODE_PATH" ]; then sudo xcode-select -s "$XCODE_PATH/Contents/Developer"; fi
           xcodebuild -version
-
       - name: Install XcodeGen
         run: brew install xcodegen
-
       - name: Generate Xcode project
         run: xcodegen generate
-
       - name: Build unsigned iOS app
+        id: build
+        continue-on-error: true
         run: |
+          set -o pipefail
+          mkdir -p build
           xcodebuild \
             -project IHORMusic.xcodeproj \
             -scheme IHORMusic \
@@ -37,8 +37,25 @@ jobs:
             -destination 'generic/platform=iOS' \
             -archivePath build/IHORMusic.xcarchive \
             CODE_SIGNING_ALLOWED=NO \
-            archive
-
+            archive 2>&1 | tee build/build.log
+      - name: Write build diagnostics
+        if: always()
+        run: |
+          if [ -f build/build.log ]; then
+            ERRORS=$(grep -E 'error:|ld:|Undefined symbols|linker command failed' build/build.log || true)
+            if [ -n "$ERRORS" ]; then
+              echo "### Build errors" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$ERRORS" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "### Build log tail (80 lines)" >> "$GITHUB_STEP_SUMMARY"
+              tail -n 80 build/build.log >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "### build.log tail (40 lines)" >> "$GITHUB_STEP_SUMMARY"
+            tail -n 40 build/build.log >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Fail if Xcode archive failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1
       - name: Package IPA
         run: |
           mkdir -p build/ipa/Payload
@@ -47,7 +64,6 @@ jobs:
           /usr/bin/zip -qry ../../IHOR-MUSIC.ipa Payload
           cd ../..
           test -s IHOR-MUSIC.ipa
-
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
@@ -55,7 +71,6 @@ jobs:
           path: IHOR-MUSIC.ipa
           if-no-files-found: error
           retention-days: 30
-
       - name: Publish IPA release
         env:
           GH_TOKEN: ${{ github.token }}
