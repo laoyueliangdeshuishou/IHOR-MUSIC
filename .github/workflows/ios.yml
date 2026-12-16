@@ -1,0 +1,67 @@
+name: IHOR MUSIC iOS Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$XCODE_PATH" ]; then sudo xcode-select -s "$XCODE_PATH/Contents/Developer"; fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project IHORMusic.xcodeproj \
+            -scheme IHORMusic \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/IHORMusic.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            archive
+
+      - name: Package IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/IHORMusic.xcarchive/Products/Applications/IHORMusic.app build/ipa/Payload/
+          cd build/ipa
+          /usr/bin/zip -qry ../../IHOR-MUSIC.ipa Payload
+          cd ../..
+          test -s IHOR-MUSIC.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IHOR-MUSIC-IPA
+          path: IHOR-MUSIC.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish IPA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-1.0.0.${{ github.run_number }}"
+          gh release create "$TAG" IHOR-MUSIC.ipa \
+            --title "IHOR MUSIC 1.0.0.${{ github.run_number }}" \
+            --notes "Unsigned iOS IPA for manual signing and installation." \
+            --target "${{ github.sha }}"
