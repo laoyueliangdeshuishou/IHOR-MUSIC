@@ -243,7 +243,7 @@ struct LibraryView: View {
                     Button { importing = true } label: { Image(systemName: "plus.circle.fill").font(.title2) }
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .flac], allowsMultipleSelection: true, onCompletion: handleImport)
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .aiff], allowsMultipleSelection: true, onCompletion: handleImport)
             .alert("Import issue", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
                 Button("OK", role: .cancel) { importError = nil }
             } message: { Text(importError ?? "") }
