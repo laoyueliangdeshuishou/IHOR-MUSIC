@@ -444,11 +444,12 @@ struct NeteasePlaylistDetailView: View {
     }
 
     private func load() async {
+        // Show the previous cache immediately, then refresh it so playlists
+        // truncated by older builds are repaired without requiring a manual tap.
         let cached = await source.cachedPlaylistTracks(id: playlist.id)
         if !cached.isEmpty {
             tracks = cached
             isLoading = false
-            return
         }
         await refresh()
     }
