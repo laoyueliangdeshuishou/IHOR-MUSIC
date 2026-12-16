@@ -12,10 +12,13 @@ final class MusicPlayer: ObservableObject {
     @Published private(set) var duration: Double = 0
     @Published private(set) var queue: [Track] = []
     @Published private(set) var queueIndex = 0
+    @Published private(set) var playbackErrorMessage: String?
 
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var failureObserver: NSObjectProtocol?
+    var remotePlaybackRecovery: ((Track) -> Void)?
 
     private init() {
         configureAudioSession()
@@ -82,6 +85,7 @@ final class MusicPlayer: ObservableObject {
         guard let url = track.playbackURL else { return }
         removeObservers()
         currentTrack = track
+        playbackErrorMessage = nil
         progress = 0
         duration = track.duration
         track.lastPlayedAt = .now
@@ -95,8 +99,32 @@ final class MusicPlayer: ObservableObject {
             object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.playNext() }
             }
+        failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, let failedTrack = self.currentTrack else { return }
+                    if failedTrack.neteaseTrackID != nil,
+                       failedTrack.remotePlaybackRetryCount == 0,
+                       let recovery = self.remotePlaybackRecovery {
+                        failedTrack.remotePlaybackRetryCount = 1
+                        recovery(failedTrack)
+                    } else {
+                        self.skipFailedRemoteTrack()
+                    }
+                }
+            }
         addTimeObserver()
         updateNowPlaying()
+    }
+
+    func skipFailedRemoteTrack() {
+        if queue.count > 1 {
+            playNext()
+            playbackErrorMessage = "这首歌暂时无法播放，已跳过。"
+        } else {
+            stop()
+            playbackErrorMessage = "这首歌暂时无法播放。"
+        }
     }
 
     private func removeObservers() {
@@ -107,6 +135,10 @@ final class MusicPlayer: ObservableObject {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
+        }
+        if let failureObserver {
+            NotificationCenter.default.removeObserver(failureObserver)
+            self.failureObserver = nil
         }
     }
 

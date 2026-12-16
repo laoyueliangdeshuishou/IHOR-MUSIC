@@ -15,10 +15,12 @@ final class Track: Identifiable {
     var dateAdded: Date
     var lastPlayedAt: Date? = nil
     var playCount: Int = 0
+    var neteaseTrackID: String? = nil
+    var remotePlaybackRetryCount: Int = 0
 
     init(title: String, artist: String = "Unknown Artist", album: String = "Unknown Album",
          fileName: String = "", duration: Double = 0, remoteURLString: String? = nil,
-         artworkFileName: String? = nil) {
+         artworkFileName: String? = nil, neteaseTrackID: String? = nil) {
         self.id = UUID()
         self.title = title
         self.artist = artist
@@ -31,6 +33,8 @@ final class Track: Identifiable {
         self.dateAdded = .now
         self.lastPlayedAt = nil
         self.playCount = 0
+        self.neteaseTrackID = neteaseTrackID
+        self.remotePlaybackRetryCount = 0
     }
 
     var fileURL: URL { MusicLibrary.musicDirectory.appendingPathComponent(fileName) }
