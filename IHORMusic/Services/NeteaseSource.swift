@@ -37,7 +37,7 @@ enum NeteaseQuality: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct MusicTrack: Identifiable, Hashable, Sendable {
+struct MusicTrack: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let title: String
     let artist: String
@@ -45,7 +45,7 @@ struct MusicTrack: Identifiable, Hashable, Sendable {
     let artworkURL: URL?
     let duration: TimeInterval
 }
-struct MusicPlaylist: Identifiable, Hashable, Sendable {
+struct MusicPlaylist: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let name: String
     let coverURL: URL?
@@ -551,6 +551,27 @@ actor NeteaseSource: MusicSource {
         return NeteaseAccount(userID: validUserID, nickname: nickname)
     }
 
+    private func cacheKey(_ category: String, _ identifier: String = "current") -> String {
+        "ihor.netease.\(category).\(identifier)"
+    }
+    private func readCache<T: Decodable>(_ type: T.Type, key: String) -> T? {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+    private func writeCache<T: Encodable>(_ value: T, key: String) {
+        guard let data = try? JSONEncoder().encode(value) else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+    func cachedLikedTracks() -> [MusicTrack] {
+        readCache([MusicTrack].self, key: cacheKey("liked")) ?? []
+    }
+    func cachedUserPlaylists() -> [MusicPlaylist] {
+        readCache([MusicPlaylist].self, key: cacheKey("playlists")) ?? []
+    }
+    func cachedPlaylistTracks(id: String) -> [MusicTrack] {
+        readCache([MusicTrack].self, key: cacheKey("playlist", id)) ?? []
+    }
+
     func clearLogin() { SecureStore.delete(account: cookieAccount) }
 
     func search(keyword: String) async throws -> [MusicTrack] {
@@ -564,8 +585,36 @@ actor NeteaseSource: MusicSource {
         let account = try await validateLogin()
         let (json, _) = try await client.weapi(NeteaseAPIEndpoints.likedList,
             parameters: ["uid": account.userID], cookie: cookie())
-        let ids = (json["ids"] as? [NSNumber] ?? []).map(\.stringValue)
-        return try await fetchSongDetails(ids)
+        let containers: [[String: Any]] = [
+            json, json["data"] as? [String: Any] ?? [:],
+            json["result"] as? [String: Any] ?? [:], json["playlist"] as? [String: Any] ?? [:]
+        ]
+        var ids: [String] = []
+        for container in containers {
+            if let values = container["ids"] as? [Any] {
+                ids = values.compactMap { value in
+                    if let number = value as? NSNumber { return number.stringValue }
+                    if let string = value as? String, !string.isEmpty { return string }
+                    if let object = value as? [String: Any] {
+                        let raw = object["id"] ?? object["songId"] ?? object["song_id"]
+                        if let number = raw as? NSNumber { return number.stringValue }
+                        if let string = raw as? String, !string.isEmpty { return string }
+                    }
+                    return nil
+                }
+                if !ids.isEmpty { break }
+            }
+        }
+        let directSongs = containers.compactMap { container -> [[String: Any]]? in
+            (container["songs"] as? [[String: Any]]) ?? (container["data"] as? [[String: Any]])
+        }.first
+        let result: [MusicTrack]
+        if !ids.isEmpty { result = try await fetchSongDetails(ids) }
+        else if let directSongs, !directSongs.isEmpty {
+            result = directSongs.map(Self.makeTrack).filter { !$0.id.isEmpty }
+        } else { throw NeteaseError.invalidResponse }
+        writeCache(result, key: cacheKey("liked"))
+        return result
     }
 
     func userPlaylists() async throws -> [MusicPlaylist] {
@@ -573,56 +622,100 @@ actor NeteaseSource: MusicSource {
         let path = NeteaseAPIEndpoints.playlists
         var allItems: [[String: Any]] = []
         var offset = 0
-
         while true {
-            let (json, _) = try await client.eapi(
-                path,
+            let (json, _) = try await client.eapi(path,
                 backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-                parameters: [
-                    "uid": account.userID,
-                    "limit": pageSize,
-                    "offset": offset,
-                    "includeVideo": true
-                ],
-                cookie: cookie()
-            )
-            let page = json["playlist"] as? [[String: Any]] ?? []
+                parameters: ["uid": account.userID, "limit": pageSize, "offset": offset, "includeVideo": true],
+                cookie: cookie())
+            let containers = [json, json["data"] as? [String: Any] ?? [:]]
+            let page = containers.compactMap { $0["playlist"] as? [[String: Any]] }.first ?? []
             allItems.append(contentsOf: page)
             if page.count < pageSize { break }
             offset += page.count
         }
-
-        return allItems.map { item in
+        let result = allItems.compactMap { item -> MusicPlaylist? in
+            let id = Self.string(item["id"])
+            guard !id.isEmpty else { return nil }
             let cover = item["coverImgUrl"] as? String
             let creator = (item["creator"] as? [String: Any])?["nickname"] as? String ?? ""
-            return MusicPlaylist(
-                id: Self.string(item["id"]),
-                name: item["name"] as? String ?? "未命名歌单",
+            return MusicPlaylist(id: id, name: item["name"] as? String ?? "未命名歌单",
                 coverURL: cover.flatMap(URL.init(string:)),
-                trackCount: (item["trackCount"] as? NSNumber)?.intValue ?? 0,
-                creator: creator
-            )
+                trackCount: (item["trackCount"] as? NSNumber)?.intValue ?? 0, creator: creator)
         }
+        writeCache(result, key: cacheKey("playlists"))
+        return result
     }
 
     func playlistTracks(id: String) async throws -> [MusicTrack] {
         let path = NeteaseAPIEndpoints.playlistDetail
-        let (json, _) = try await client.eapi(path, backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+        let (json, _) = try await client.eapi(path,
+            backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
             parameters: ["id": id, "c": "[]", "t": "-1", "n": pageSize, "s": 0], cookie: cookie())
-        let playlist = json["playlist"] as? [String: Any] ?? [:]
-        let ids = (playlist["trackIds"] as? [[String: Any]] ?? []).compactMap { Self.string($0["id"]).isEmpty ? nil : Self.string($0["id"]) }
-        if !ids.isEmpty { return try await fetchSongDetails(ids) }
-        return (playlist["tracks"] as? [[String: Any]] ?? []).map(Self.makeTrack)
+        let playlist = json["playlist"] as? [String: Any]
+            ?? (json["data"] as? [String: Any])?["playlist"] as? [String: Any]
+            ?? json["data"] as? [String: Any] ?? [:]
+        let rawIDs = playlist["trackIds"] as? [Any] ?? []
+        let ids = rawIDs.compactMap { value -> String? in
+            if let object = value as? [String: Any] {
+                let id = Self.string(object["id"] ?? object["songId"] ?? object["song_id"])
+                return id.isEmpty ? nil : id
+            }
+            let id = Self.string(value)
+            return id.isEmpty ? nil : id
+        }
+        let result: [MusicTrack]
+        if !ids.isEmpty { result = try await fetchSongDetails(ids) }
+        else {
+            let songs = (playlist["tracks"] as? [[String: Any]])
+                ?? (playlist["songs"] as? [[String: Any]]) ?? []
+            result = songs.map(Self.makeTrack).filter { !$0.id.isEmpty }
+        }
+        guard !result.isEmpty || (playlist["trackCount"] as? NSNumber)?.intValue == 0 else {
+            throw NeteaseError.invalidResponse
+        }
+        writeCache(result, key: cacheKey("playlist", id))
+        return result
     }
 
     func streamURL(trackID: String, quality: String) async throws -> URL {
+        guard !trackID.isEmpty else { throw NeteaseError.missingStream }
         let path = NeteaseAPIEndpoints.songURL
-        let (json, _) = try await client.eapi(path, backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-            parameters: ["ids": "[\(trackID)]", "level": quality, "encodeType": "flac"],
-            cookie: cookie(), decryptResponse: true)
-        let items = json["data"] as? [[String: Any]] ?? []
-        guard let raw = items.first?["url"] as? String, let url = URL(string: raw) else { throw NeteaseError.missingStream }
-        return url
+        var levels: [String] = []
+        for level in [quality, NeteaseQuality.exhigh.rawValue, NeteaseQuality.higher.rawValue, NeteaseQuality.standard.rawValue] {
+            if !levels.contains(level) { levels.append(level) }
+        }
+        for level in levels {
+            do {
+                let (json, _) = try await client.eapi(path,
+                    backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+                    parameters: ["ids": "[\(trackID)]", "level": level, "encodeType": "mp3"],
+                    cookie: cookie(), decryptResponse: false)
+                if let url = Self.streamURL(from: json) { return url }
+            } catch NeteaseError.unavailable { continue }
+        }
+        let (legacy, _) = try await client.plainPost("/api/song/enhance/player/url",
+            parameters: ["ids": "[\(trackID)]", "br": "320000"], cookie: cookie())
+        if let url = Self.streamURL(from: legacy) { return url }
+        throw NeteaseError.missingStream
+    }
+
+    private static func streamURL(from json: [String: Any]) -> URL? {
+        let containers: [[String: Any]] = [
+            json, json["data"] as? [String: Any] ?? [:], json["result"] as? [String: Any] ?? [:]
+        ]
+        for container in containers {
+            let entries = (container["data"] as? [[String: Any]])
+                ?? (container["urls"] as? [[String: Any]])
+                ?? (container["url"] as? [[String: Any]]) ?? []
+            for entry in entries {
+                guard let raw = entry["url"] as? String, let url = URL(string: raw),
+                      ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { continue }
+                return url
+            }
+            if let raw = container["url"] as? String, let url = URL(string: raw),
+               ["http", "https"].contains(url.scheme?.lowercased() ?? "") { return url }
+        }
+        return nil
     }
 
     func lyrics(trackID: String) async throws -> String? {
@@ -636,17 +729,24 @@ actor NeteaseSource: MusicSource {
     }
 
     private func fetchSongDetails(_ ids: [String]) async throws -> [MusicTrack] {
-        guard !ids.isEmpty else { return [] }
+        var seen = Set<String>()
+        let normalized = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !normalized.isEmpty else { return [] }
         var output: [MusicTrack] = []
-        for start in stride(from: 0, to: ids.count, by: pageSize) {
-            let batch = Array(ids[start..<min(start + pageSize, ids.count)])
+        for start in stride(from: 0, to: normalized.count, by: pageSize) {
+            let batch = Array(normalized[start..<min(start + pageSize, normalized.count)])
             let detailPayload = batch.map { ["id": $0, "v": 0] as [String: Any] }
             let data = try JSONSerialization.data(withJSONObject: detailPayload, options: [.sortedKeys])
             let compact = String(data: data, encoding: .utf8) ?? "[]"
             let path = NeteaseAPIEndpoints.songDetail
-            let (json, _) = try await client.eapi(path, backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+            let (json, _) = try await client.eapi(path,
+                backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
                 parameters: ["c": compact, "rv": true], cookie: cookie())
-            output.append(contentsOf: (json["songs"] as? [[String: Any]] ?? []).map(Self.makeTrack))
+            let containers: [[String: Any]] = [
+                json, json["data"] as? [String: Any] ?? [:], json["result"] as? [String: Any] ?? [:]
+            ]
+            let songs = containers.compactMap { $0["songs"] as? [[String: Any]] }.first ?? []
+            output.append(contentsOf: songs.map(Self.makeTrack).filter { !$0.id.isEmpty })
         }
         return output
     }

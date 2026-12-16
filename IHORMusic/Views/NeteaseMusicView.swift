@@ -46,7 +46,13 @@ struct NeteaseMusicView: View {
         }
         .onAppear {
             configureRemotePlaybackRecovery()
-            Task { await login.restoreSession() }
+            Task {
+                await login.restoreSession()
+                if login.isLoggedIn {
+                    liked = await source.cachedLikedTracks()
+                    playlists = await source.cachedUserPlaylists()
+                }
+            }
         }
         .onReceive(player.$playbackErrorMessage.compactMap { $0 }) { message in
             errorMessage = message
@@ -288,14 +294,14 @@ struct NeteaseMusicView: View {
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
         do { liked = try await source.likedTracks() }
-        catch { errorMessage = error.localizedDescription }
+        catch { if liked.isEmpty { errorMessage = error.localizedDescription } }
     }
 
     private func loadPlaylists() async {
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
         do { playlists = try await source.userPlaylists() }
-        catch { errorMessage = error.localizedDescription }
+        catch { if playlists.isEmpty { errorMessage = error.localizedDescription } }
     }
 
     @ViewBuilder
@@ -411,6 +417,13 @@ struct NeteasePlaylistDetailView: View {
         .scrollContentBackground(.hidden)
         .background(Color(red: 0.035, green: 0.04, blue: 0.065))
         .navigationTitle(playlist.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                    .disabled(isLoading)
+            }
+        }
+        .refreshable { await refresh() }
         .task { await load() }
         .alert("网易云音乐", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("好", role: .cancel) { errorMessage = nil }
@@ -418,9 +431,20 @@ struct NeteasePlaylistDetailView: View {
     }
 
     private func load() async {
+        let cached = await source.cachedPlaylistTracks(id: playlist.id)
+        if !cached.isEmpty {
+            tracks = cached
+            isLoading = false
+            return
+        }
+        await refresh()
+    }
+
+    private func refresh() async {
+        isLoading = true
+        defer { isLoading = false }
         do { tracks = try await source.playlistTracks(id: playlist.id) }
-        catch { errorMessage = error.localizedDescription }
-        isLoading = false
+        catch { if tracks.isEmpty { errorMessage = error.localizedDescription } }
     }
 
     private func showLyrics(_ track: MusicTrack) async {
