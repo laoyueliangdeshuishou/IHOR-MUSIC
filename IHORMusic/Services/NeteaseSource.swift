@@ -649,7 +649,7 @@ actor NeteaseSource: MusicSource {
         // Fetch the complete list through track/all in bounded pages first.
         var pagedSongs: [[String: Any]] = []
         var offset = 0
-        var pagingWorked = false
+        var pagingCompleted = false
         for _ in 0..<100 {
             do {
                 let (pageJSON, _) = try await client.plainGet("/api/playlist/track/all",
@@ -661,10 +661,12 @@ actor NeteaseSource: MusicSource {
                 guard let page = Self.nestedArrays(in: pageJSON, matching: ["songs", "tracks"]).first else {
                     break
                 }
-                pagingWorked = true
                 let songs = page.compactMap { $0 as? [String: Any] }
                 pagedSongs.append(contentsOf: songs)
-                if songs.count < pageSize { break }
+                if songs.count < pageSize {
+                    pagingCompleted = true
+                    break
+                }
                 offset += songs.count
             } catch {
                 break
@@ -672,7 +674,7 @@ actor NeteaseSource: MusicSource {
         }
 
         var result = pagedSongs.map(Self.makeTrack).filter { !$0.id.isEmpty }
-        if !pagingWorked || result.isEmpty {
+        if !pagingCompleted || result.isEmpty {
             let path = NeteaseAPIEndpoints.playlistDetail
             let (json, _) = try await client.eapi(path,
                 backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
