@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import UIKit
 
 struct ImportedTrack: Sendable {
     let fileName: String
@@ -141,6 +142,23 @@ enum MusicLibrary {
             duration: seconds.isFinite ? max(0, seconds) : 0,
             artworkFileName: artworkName
         )
+    }
+
+    static func cacheArtwork(from remoteURL: URL?) async -> String? {
+        guard let remoteURL, let scheme = remoteURL.scheme?.lowercased(),
+              ["http", "https"].contains(scheme) else { return nil }
+        do {
+            var request = URLRequest(url: remoteURL)
+            request.timeoutInterval = 15
+            request.setValue("IHOR-MUSIC/1.0", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let response = response as? HTTPURLResponse,
+                  (200...299).contains(response.statusCode),
+                  !data.isEmpty, UIImage(data: data) != nil else { return nil }
+            let name = UUID().uuidString + ".art"
+            try data.write(to: artworkDirectory.appendingPathComponent(name), options: .atomic)
+            return name
+        } catch { return nil }
     }
 
     static func saveLyrics(_ text: String) throws -> String {

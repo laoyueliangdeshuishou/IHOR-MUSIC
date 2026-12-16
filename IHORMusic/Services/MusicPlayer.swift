@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import AVFoundation
 import MediaPlayer
+import UIKit
 
 @MainActor
 final class MusicPlayer: ObservableObject {
@@ -212,7 +213,7 @@ final class MusicPlayer: ObservableObject {
 
     private func updateNowPlaying() {
         guard let track = currentTrack else { return }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
             MPMediaItemPropertyAlbumTitle: track.album,
@@ -220,5 +221,9 @@ final class MusicPlayer: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
             MPMediaItemPropertyPlaybackDuration: duration
         ]
+        if let artworkURL = track.artworkURL, let image = UIImage(contentsOfFile: artworkURL.path) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }

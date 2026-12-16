@@ -756,10 +756,21 @@ actor NeteaseSource: MusicSource {
         let artist = artists.compactMap { $0["name"] as? String }.joined(separator: " / ")
         let album = item["al"] as? [String: Any] ?? item["album"] as? [String: Any] ?? [:]
         let milliseconds = (item["dt"] as? NSNumber)?.doubleValue ?? (item["duration"] as? NSNumber)?.doubleValue ?? 0
-        let cover = album["picUrl"] as? String
+        let candidates: [Any?] = [
+            album["picUrl"], album["pic"], album["url"], album["coverUrl"],
+            item["picUrl"], item["cover"], item["coverUrl"], item["blurPicUrl"],
+            item["albumPic"], item["imageUrl"]
+        ]
+        let cover = candidates.compactMap { $0 as? String }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty && ($0.hasPrefix("https://") || $0.hasPrefix("http://")) }
+        let normalizedCover = cover.flatMap { raw -> URL? in
+            let secure = raw.replacingOccurrences(of: "http://", with: "https://")
+            return URL(string: secure)
+        }
         return MusicTrack(id: string(item["id"]), title: item["name"] as? String ?? "未知歌曲",
             artist: artist.isEmpty ? "未知艺人" : artist, album: album["name"] as? String ?? "",
-            artworkURL: cover.flatMap(URL.init(string:)), duration: milliseconds > 1000 ? milliseconds / 1000 : milliseconds)
+            artworkURL: normalizedCover, duration: milliseconds > 1000 ? milliseconds / 1000 : milliseconds)
     }
 
     private static func string(_ value: Any?) -> String {

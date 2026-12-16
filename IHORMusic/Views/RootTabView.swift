@@ -23,9 +23,8 @@ struct RootTabView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            tabContent(DiscoverView()).tabItem { Label("Discover", systemImage: "sparkles") }.tag(0)
-            tabContent(OnlineSearchView()).tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(4)
-            tabContent(LibraryView()).tabItem { Label("Library", systemImage: "square.stack.3d.up") }.tag(1)
+            tabContent(AlbumWallHomeView()).tabItem { Label("Albums", systemImage: "square.stack.3d.up") }.tag(0)
+            tabContent(ProviderLoginCenterView()).tabItem { Label("Accounts", systemImage: "person.crop.circle") }.tag(4)
             tabContent(PlayerHomeView()).tabItem { Label("Player", systemImage: "waveform") }.tag(2)
             tabContent(SettingsView()).tabItem { Label("Settings", systemImage: "slider.horizontal.3") }.tag(3)
         }
@@ -106,6 +105,203 @@ struct DiscoverView: View {
     }
 }
 
+struct AlbumWallHomeView: View {
+    @EnvironmentObject private var player: MusicPlayer
+    @Environment(\.modelContext) private var context
+    @Query(sort: \Track.dateAdded, order: .reverse) private var tracks: [Track]
+    @State private var importing = false
+    @State private var showingStreamSheet = false
+    @State private var importMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color(red: 0.91, green: 0.90, blue: 0.87).ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("IHOR MUSIC").font(.system(size: 11, weight: .black, design: .rounded)).tracking(3).foregroundStyle(.black.opacity(0.48))
+                            Text("Albums").font(.system(size: 34, weight: .bold, design: .serif)).foregroundStyle(.black)
+                        }
+                        Spacer()
+                        Text("\(tracks.count) RECORDS").font(.system(size: 9, weight: .bold, design: .rounded)).tracking(1.5).foregroundStyle(.black.opacity(0.48))
+                    }
+                    .padding(.horizontal, 22).padding(.top, 24)
+                    Text("YOUR COLLECTION, ON DISPLAY")
+                        .font(.system(size: 9, weight: .bold)).tracking(2.2).foregroundStyle(.black.opacity(0.42))
+                        .padding(.horizontal, 22).padding(.top, 7)
+                    Spacer(minLength: 12)
+                    if tracks.isEmpty {
+                        ContentUnavailableView("Your wall is empty", systemImage: "square.stack.3d.up",
+                            description: Text("Import audio files or add a stream to build your album wall."))
+                            .foregroundStyle(.black.opacity(0.72))
+                    } else {
+                        AlbumWallView(tracks: tracks) { player.play($0, from: tracks) }
+                    }
+                    Spacer(minLength: 12)
+                    if let current = player.currentTrack {
+                        HStack(spacing: 12) {
+                            AlbumCoverArt(track: current, index: current.title.count)
+                                .frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 4))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(current.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.black).lineLimit(1)
+                                Text(current.artist).font(.system(size: 11)).foregroundStyle(.black.opacity(0.55)).lineLimit(1)
+                            }
+                            Spacer()
+                            Button { player.togglePlayback() } label: {
+                                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 17, weight: .semibold)).foregroundStyle(.black)
+                            }
+                        }
+                        .padding(12).background(.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+                        .padding(.horizontal, 18).padding(.bottom, 16)
+                    }
+                }
+            }
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { showingStreamSheet = true } label: { Image(systemName: "link.badge.plus") }
+                    Button { importing = true } label: { Image(systemName: "plus") }
+                }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: supportedAudioTypes, allowsMultipleSelection: true) { result in
+                importFiles(result)
+            }
+            .sheet(isPresented: $showingStreamSheet) {
+                AddStreamSheet { context.insert($0) }.presentationDetents([.medium, .large])
+            }
+            .alert("Music", isPresented: Binding(get: { importMessage != nil }, set: { if !$0 { importMessage = nil } })) {
+                Button("OK", role: .cancel) { importMessage = nil }
+            } message: { Text(importMessage ?? "") }
+            .toolbarBackground(.visible, for: .navigationBar)
+        }
+        .preferredColorScheme(.light)
+    }
+
+    private var supportedAudioTypes: [UTType] {
+        var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff]
+        if let flac = UTType(filenameExtension: "flac") { types.append(flac) }
+        return types
+    }
+
+    private func importFiles(_ result: Result<[URL], Error>) {
+        do {
+            let urls = try result.get()
+            guard !urls.isEmpty else { return }
+            Task { @MainActor in
+                var added = 0
+                var errors: [String] = []
+                for url in urls {
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let imported = try await MusicLibrary.importFile(from: url, securityScopeAlreadyAccessed: access)
+                        context.insert(Track(title: imported.title, artist: imported.artist, album: imported.album,
+                            fileName: imported.fileName, duration: imported.duration, artworkFileName: imported.artworkFileName))
+                        added += 1
+                    } catch { errors.append(error.localizedDescription) }
+                }
+                try? context.save()
+                importMessage = errors.isEmpty ? "Imported \(added) tracks." : "Imported \(added) tracks. " + errors.prefix(2).joined(separator: " ")
+            }
+        } catch { importMessage = error.localizedDescription }
+    }
+}
+
+struct ProviderLoginCenterView: View {
+    @State private var qqKey = ""
+    @State private var statusMessage: String?
+    @State private var showingAppleInfo = false
+    @State private var showingSodaInfo = false
+    private var hasQQKey: Bool { SecureStore.get(account: "qqMusicAPIKey")?.isEmpty == false }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("MUSIC ACCOUNTS").font(.system(size: 10, weight: .bold)).tracking(2.5).foregroundStyle(.white.opacity(0.48))
+                        Text("Connect your sound.").font(.system(size: 30, weight: .bold, design: .rounded))
+                        Text("Choose a music service to connect with IHOR MUSIC.")
+                            .font(.subheadline).foregroundStyle(IHORPalette.muted)
+                    }.padding(.bottom, 4)
+                    NavigationLink {
+                        NeteaseMusicView()
+                    } label: {
+                        providerCard("网易云音乐", subtitle: "二维码登录 · 歌曲、红心与歌单", symbol: "cloud", status: "打开登录")
+                    }.buttonStyle(.plain)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("QQ 音乐", systemImage: "music.note")
+                                .font(.headline)
+                            Spacer()
+                            Text(hasQQKey ? "已保存密钥" : "需要 API Key")
+                                .font(.caption2).foregroundStyle(hasQQKey ? .green : .secondary)
+                        }
+                        SecureField("粘贴 QQ 音乐 qmk- API Key", text: $qqKey)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .padding(12).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                        HStack {
+                            Button("保存密钥") {
+                                do {
+                                    try SecureStore.set(qqKey.trimmingCharacters(in: .whitespacesAndNewlines), account: "qqMusicAPIKey")
+                                    qqKey = ""
+                                    statusMessage = "QQ 音乐 API Key 已安全保存。"
+                                } catch { statusMessage = error.localizedDescription }
+                            }.disabled(qqKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Spacer()
+                            Button("获取 Key") {
+                                if let url = URL(string: "https://y.qq.com/n/ryqq_v2/qqmusic_skills") { UIApplication.shared.open(url) }
+                            }
+                        }.font(.subheadline.weight(.semibold))
+                        Text("密钥保存在 iPhone 钥匙串。当前先完成官方账号凭据绑定；曲库与播放能力需按腾讯开放接口权限继续接入。")
+                            .font(.caption2).foregroundStyle(IHORPalette.muted)
+                    }
+                    .padding(17).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
+                    Button { showingAppleInfo = true } label: {
+                        providerCard("Apple Music", subtitle: "MusicKit 授权 · 需要 Apple 开发者侧配置", symbol: "apple.logo", status: "授权条件待配置")
+                    }.buttonStyle(.plain)
+                    Button { showingSodaInfo = true } label: {
+                        providerCard("汽水音乐", subtitle: "抖音开放平台授权条件待确认", symbol: "music.mic", status: "接入预留")
+                    }.buttonStyle(.plain)
+                }
+                .padding(22)
+            }
+            .background(IHORPalette.background.ignoresSafeArea())
+            .navigationTitle("Accounts")
+            .onAppear { qqKey = "" }
+            .alert("平台接入说明", isPresented: $showingAppleInfo) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("Apple Music 完整曲库接入需要 MusicKit 服务标识、开发者令牌和对应 App 能力配置。当前签名包尚未配置这些凭据，因此不会显示虚假的已登录状态。")
+            }
+            .alert("汽水音乐接入说明", isPresented: $showingSodaInfo) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("汽水音乐目前仅保留独立入口。需要汽水音乐/抖音开放平台明确提供的 OAuth 应用权限，普通抖音登录授权不代表可访问汽水音乐曲库。")
+            }
+            .alert("账号配置", isPresented: Binding(get: { statusMessage != nil }, set: { if !$0 { statusMessage = nil } })) {
+                Button("好", role: .cancel) { statusMessage = nil }
+            } message: { Text(statusMessage ?? "") }
+        }
+    }
+
+    private func providerCard(_ name: String, subtitle: String, symbol: String, status: String) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: symbol).font(.title2).frame(width: 48, height: 48)
+                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 13))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(name).font(.headline)
+                Text(subtitle).font(.caption).foregroundStyle(IHORPalette.muted).multilineTextAlignment(.leading)
+            }
+            Spacer(minLength: 6)
+            Text(status).font(.caption2.weight(.medium)).foregroundStyle(.white.opacity(0.68))
+        }
+        .padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
+        .contentShape(Rectangle())
+    }
+}
+
 struct EmptyHeroCard: View {
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -132,30 +328,44 @@ struct AlbumWallView: View {
     let play: (Track) -> Void
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 17) {
-                ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                    Button { play(track) } label: {
-                        VStack(alignment: .leading, spacing: 12) {
-                            AlbumCoverArt(track: track, index: index)
-                                .frame(width: 218, height: 218)
-                                .clipShape(RoundedRectangle(cornerRadius: 24))
-                                .shadow(color: IHORPalette.accents[index % IHORPalette.accents.count][0].opacity(0.26), radius: 22, y: 12)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(track.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                Text(track.artist).font(.caption).foregroundStyle(IHORPalette.muted).lineLimit(1)
-                            }.padding(.horizontal, 3)
-                        }.frame(width: 218, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                    .scrollTransition(.interactive, axis: .horizontal) { content, phase in
-                        content.scaleEffect(phase.isIdentity ? 1 : 0.86)
-                            .rotation3DEffect(.degrees(phase.value * 27), axis: (x: 0, y: 1, z: 0), perspective: 0.72)
-                            .opacity(phase.isIdentity ? 1 : 0.78)
+        GeometryReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .center, spacing: -18) {
+                    ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                        Button { play(track) } label: {
+                            ZStack(alignment: .trailing) {
+                                AlbumCoverArt(track: track, index: index)
+                                    .frame(width: min(174, proxy.size.width * 0.43), height: min(226, proxy.size.height * 0.82))
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                                    .overlay(alignment: .trailing) {
+                                        Rectangle()
+                                            .fill(LinearGradient(colors: [.black.opacity(0.62), .white.opacity(0.10), .black.opacity(0.28)], startPoint: .leading, endPoint: .trailing))
+                                            .frame(width: 9)
+                                            .offset(x: 8)
+                                    }
+                                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(.white.opacity(0.20), lineWidth: 0.7))
+                                    .shadow(color: .black.opacity(0.42), radius: 12, x: 7, y: 11)
+                            }
+                            .rotation3DEffect(.degrees(index.isMultiple(of: 2) ? -7 : 7), axis: (x: 0, y: 1, z: 0), perspective: 0.38)
+                            .rotationEffect(.degrees(index.isMultiple(of: 2) ? -1.8 : 1.8))
+                            .frame(width: min(174, proxy.size.width * 0.43) + 10,
+                                   height: min(226, proxy.size.height * 0.82) + 20)
+                        }
+                        .buttonStyle(.plain)
+                        .scrollTransition(.interactive, axis: .horizontal) { content, phase in
+                            content
+                                .scaleEffect(phase.isIdentity ? 1 : 0.78)
+                                .rotation3DEffect(.degrees(phase.value * 34), axis: (x: 0, y: 1, z: 0), perspective: 0.32)
+                                .opacity(phase.isIdentity ? 1 : 0.72)
+                        }
                     }
                 }
-            }.padding(.horizontal, 2).padding(.vertical, 8)
+                .padding(.horizontal, max(18, proxy.size.width * 0.08))
+                .padding(.vertical, 18)
+            }
+            .scrollTargetBehavior(.viewAligned)
         }
+        .frame(height: 276)
     }
 }
 
@@ -375,7 +585,7 @@ struct PlayerHomeView: View {
                     NowPlayingContent(showingQueue: $showingQueue, showingLyrics: $showingLyrics)
                 } else {
                     ContentUnavailableView("Nothing playing", systemImage: "waveform",
-                        description: Text("Choose an album from Discover or a track from your Library."))
+                        description: Text("Choose a record from the 3D album wall or connect a music account."))
                 }
             }
             .background(IHORPalette.background).navigationTitle("Now Playing")

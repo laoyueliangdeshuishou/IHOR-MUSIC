@@ -346,9 +346,10 @@ struct NeteaseMusicView: View {
     private func play(_ track: MusicTrack) async {
         do {
             let url = try await source.streamURL(trackID: track.id, quality: selectedQuality.rawValue)
+            let artworkName = await MusicLibrary.cacheArtwork(from: track.artworkURL)
             let item = Track(title: track.title, artist: track.artist, album: track.album,
                              fileName: "", duration: track.duration, remoteURLString: url.absoluteString,
-                             neteaseTrackID: track.id)
+                             artworkFileName: artworkName, neteaseTrackID: track.id)
             context.insert(item)
             player.play(item)
             if let text = try? await source.lyrics(trackID: track.id) {
@@ -457,9 +458,10 @@ struct NeteasePlaylistDetailView: View {
     private func play(_ track: MusicTrack) async {
         do {
             let url = try await source.streamURL(trackID: track.id, quality: quality.rawValue)
+            let artworkName = await MusicLibrary.cacheArtwork(from: track.artworkURL)
             let item = Track(title: track.title, artist: track.artist, album: track.album,
                              fileName: "", duration: track.duration, remoteURLString: url.absoluteString,
-                             neteaseTrackID: track.id)
+                             artworkFileName: artworkName, neteaseTrackID: track.id)
             context.insert(item)
             player.play(item)
             if let text = try? await source.lyrics(trackID: track.id) {
