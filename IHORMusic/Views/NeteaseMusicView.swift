@@ -230,6 +230,17 @@ struct NeteaseMusicView: View {
                                 .background(.white, in: RoundedRectangle(cornerRadius: 14))
                             Spacer()
                         }
+                    } else {
+                        VStack(spacing: 10) {
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 38))
+                            Text("二维码生成失败，请刷新")
+                                .font(.caption)
+                        }
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 210)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 14))
                     }
                     Button("取消扫码") { login.cancelPolling() }
                     Button("刷新二维码") { Task { await login.startQRCode() } }
@@ -255,7 +266,9 @@ struct NeteaseMusicView: View {
         filter.message = data
         filter.correctionLevel = "M"
         guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
-        return UIImage(ciImage: output)
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(output, from: output.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 
     private func search() async {

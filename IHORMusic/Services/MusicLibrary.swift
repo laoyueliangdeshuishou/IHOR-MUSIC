@@ -33,32 +33,55 @@ enum MusicLibrary {
         let access = sourceURL.startAccessingSecurityScopedResource()
         defer { if access { sourceURL.stopAccessingSecurityScopedResource() } }
 
-        let fileName = UUID().uuidString + "-" + sourceURL.lastPathComponent
-        let destination = musicDirectory.appendingPathComponent(fileName)
-        try FileManager.default.copyItem(at: sourceURL, to: destination)
-
-        let asset = AVURLAsset(url: destination)
-        let metadata: [AVMetadataItem]
-        let assetDuration: CMTime
-        do {
-            metadata = try await asset.load(.commonMetadata)
-            assetDuration = try await asset.load(.duration)
-        } catch {
-            try? FileManager.default.removeItem(at: destination)
-            throw error
+        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+            throw NSError(domain: "IHORMusic", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "The selected audio file is unavailable. Download it in Files and try again."])
         }
 
+        let fileName = UUID().uuidString + "-" + sourceURL.lastPathComponent
+        let destination = musicDirectory.appendingPathComponent(fileName)
+        try FileManager.default.createDirectory(at: musicDirectory, withIntermediateDirectories: true)
+
+        var coordinationError: NSError?
+        var copyError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinationError) { coordinatedURL in
+            do {
+                try FileManager.default.copyItem(at: coordinatedURL, to: destination)
+            } catch {
+                copyError = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let copyError { throw copyError }
+
+        let asset = AVURLAsset(url: destination)
+        let isPlayable = (try? await asset.load(.isPlayable)) ?? true
+        guard isPlayable else {
+            try? FileManager.default.removeItem(at: destination)
+            throw NSError(domain: "IHORMusic", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: "This audio format cannot be played by iOS. Try MP3, M4A, AAC, WAV, AIFF or FLAC."])
+        }
+
+        // Metadata is optional: some valid audio files do not expose common metadata.
+        let metadata = (try? await asset.load(.commonMetadata)) ?? []
+        let assetDuration = (try? await asset.load(.duration))
         let title = metadata.first(where: { $0.commonKey == .commonKeyTitle })?.stringValue
         let artist = metadata.first(where: { $0.commonKey == .commonKeyArtist })?.stringValue
         let album = metadata.first(where: { $0.commonKey == .commonKeyAlbumName })?.stringValue
-        let seconds = CMTimeGetSeconds(assetDuration)
+        let seconds = assetDuration.map(CMTimeGetSeconds) ?? 0
         var artworkName: String?
         if let data = metadata.first(where: { $0.commonKey == .commonKeyArtwork })?.dataValue {
             let name = UUID().uuidString + ".art"
-            try data.write(to: artworkDirectory.appendingPathComponent(name), options: Data.WritingOptions.atomic)
-            artworkName = name
+            do {
+                try FileManager.default.createDirectory(at: artworkDirectory, withIntermediateDirectories: true)
+                try data.write(to: artworkDirectory.appendingPathComponent(name), options: .atomic)
+                artworkName = name
+            } catch {
+                artworkName = nil
+            }
         }
-        let cleanTitle = title?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         return ImportedTrack(
             fileName: fileName,
             title: (cleanTitle?.isEmpty == false ? cleanTitle! : sourceURL.deletingPathExtension().lastPathComponent),

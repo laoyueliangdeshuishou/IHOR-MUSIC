@@ -245,12 +245,40 @@ struct LibraryView: View {
     }
 
     private func handleImport(_ result: Result<[URL], Error>) {
-        Task {
+        Task { @MainActor in
             do {
-                for url in try result.get() {
-                    let item = try await MusicLibrary.importFile(from: url)
-                    context.insert(Track(title: item.title, artist: item.artist, album: item.album,
-                        fileName: item.fileName, duration: item.duration, artworkFileName: item.artworkFileName))
+                let urls = try result.get()
+                var importedTracks: [Track] = []
+                var failures: [String] = []
+
+                for url in urls {
+                    do {
+                        let item = try await MusicLibrary.importFile(from: url)
+                        let track = Track(title: item.title, artist: item.artist, album: item.album,
+                                          fileName: item.fileName, duration: item.duration,
+                                          artworkFileName: item.artworkFileName)
+                        context.insert(track)
+                        importedTracks.append(track)
+                    } catch {
+                        failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+
+                do {
+                    try context.save()
+                } catch {
+                    for track in importedTracks {
+                        MusicLibrary.removeFiles(for: track)
+                        context.delete(track)
+                    }
+                    throw error
+                }
+
+                if !failures.isEmpty {
+                    let summary = importedTracks.isEmpty ? "No files were imported." : "Imported \(importedTracks.count) file(s)."
+                    importError = summary + "\n" + failures.prefix(3).joined(separator: "\n")
+                } else if importedTracks.isEmpty {
+                    importError = "No audio files were selected."
                 }
             } catch {
                 importError = error.localizedDescription

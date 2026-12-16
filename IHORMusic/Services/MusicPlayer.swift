@@ -18,6 +18,7 @@ final class MusicPlayer: ObservableObject {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var failureObserver: NSObjectProtocol?
+    private var itemStatusObservation: NSKeyValueObservation?
     var remotePlaybackRecovery: ((Track) -> Void)?
 
     private init() {
@@ -82,8 +83,17 @@ final class MusicPlayer: ObservableObject {
     }
 
     private func start(_ track: Track) {
-        guard let url = track.playbackURL else { return }
         removeObservers()
+        guard let url = track.playbackURL else {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            currentTrack = track
+            playbackErrorMessage = "Audio file is missing or unavailable. Please import it again."
+            isPlaying = false
+            progress = 0
+            duration = 0
+            return
+        }
         currentTrack = track
         playbackErrorMessage = nil
         progress = 0
@@ -91,6 +101,18 @@ final class MusicPlayer: ObservableObject {
         track.lastPlayedAt = .now
         track.playCount += 1
         let item = AVPlayerItem(url: url)
+        let trackID = track.id
+        let isRemoteTrack = track.neteaseTrackID != nil
+        itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            guard observedItem.status == .failed else { return }
+            let errorText = observedItem.error?.localizedDescription
+                ?? "This audio format could not be played. Try MP3, M4A, AAC, WAV, AIFF or FLAC."
+            Task { @MainActor in
+                guard let self, self.currentTrack?.id == trackID, !isRemoteTrack else { return }
+                self.isPlaying = false
+                self.playbackErrorMessage = errorText
+            }
+        }
         if player == nil { player = AVPlayer() }
         player?.replaceCurrentItem(with: item)
         player?.play()
@@ -128,6 +150,7 @@ final class MusicPlayer: ObservableObject {
     }
 
     private func removeObservers() {
+        itemStatusObservation = nil
         if let timeObserver, let player {
             player.removeTimeObserver(timeObserver)
             self.timeObserver = nil
