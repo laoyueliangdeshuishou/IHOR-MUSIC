@@ -125,13 +125,18 @@ final class MusicPlayer: ObservableObject {
             object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, let failedTrack = self.currentTrack else { return }
-                    if failedTrack.neteaseTrackID != nil,
-                       failedTrack.remotePlaybackRetryCount == 0,
-                       let recovery = self.remotePlaybackRecovery {
-                        failedTrack.remotePlaybackRetryCount = 1
-                        recovery(failedTrack)
+                    if failedTrack.neteaseTrackID != nil {
+                        if failedTrack.remotePlaybackRetryCount == 0,
+                           let recovery = self.remotePlaybackRecovery {
+                            failedTrack.remotePlaybackRetryCount = 1
+                            recovery(failedTrack)
+                        } else {
+                            self.skipFailedRemoteTrack()
+                        }
                     } else {
-                        self.skipFailedRemoteTrack()
+                        self.player?.pause()
+                        self.isPlaying = false
+                        self.playbackErrorMessage = "本地音频无法播放。请确认文件完整，并尝试 MP3、M4A、AAC、WAV、AIFF 或 FLAC 格式。"
                     }
                 }
             }

@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import UniformTypeIdentifiers
 
 struct ImportedTrack {
     let fileName: String
@@ -29,47 +30,77 @@ enum MusicLibrary {
         return url
     }
 
-    static func importFile(from sourceURL: URL) async throws -> ImportedTrack {
-        let access = sourceURL.startAccessingSecurityScopedResource()
-        defer { if access { sourceURL.stopAccessingSecurityScopedResource() } }
-
-        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
-            throw NSError(domain: "IHORMusic", code: 4,
-                          userInfo: [NSLocalizedDescriptionKey: "The selected audio file is unavailable. Download it in Files and try again."])
+    static func importFile(from sourceURL: URL,
+                           securityScopeAlreadyStarted: Bool = false) async throws -> ImportedTrack {
+        let access = securityScopeAlreadyStarted ? false : sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if access { sourceURL.stopAccessingSecurityScopedResource() }
         }
 
+        guard sourceURL.isFileURL else {
+            throw NSError(domain: "IHORMusic", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "请选择 iPhone「文件」App 中的本地音频文件。"])
+        }
+
+        let fileExtension = sourceURL.pathExtension.lowercased()
+        let knownAudioExtensions: Set<String> = [
+            "mp3", "m4a", "aac", "wav", "wave", "aiff", "aif",
+            "flac", "caf", "alac", "mp4", "m4p", "ogg", "oga", "opus"
+        ]
+        let conformsToAudio = UTType(filenameExtension: fileExtension)?.conforms(to: .audio) ?? false
+        guard conformsToAudio || knownAudioExtensions.contains(fileExtension) else {
+            throw NSError(domain: "IHORMusic", code: 6,
+                          userInfo: [NSLocalizedDescriptionKey: "所选文件不是受支持的音频文件（MP3、M4A、AAC、WAV、AIFF、FLAC 等）。"])
+        }
+
+        let directory = musicDirectory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let fileName = UUID().uuidString + "-" + sourceURL.lastPathComponent
-        let destination = musicDirectory.appendingPathComponent(fileName)
-        try FileManager.default.createDirectory(at: musicDirectory, withIntermediateDirectories: true)
+        let destination = directory.appendingPathComponent(fileName)
 
         var coordinationError: NSError?
         var copyError: Error?
+        var didCopy = false
         let coordinator = NSFileCoordinator(filePresenter: nil)
         coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinationError) { coordinatedURL in
             do {
+                let values = try coordinatedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values.isRegularFile != false else {
+                    throw NSError(domain: "IHORMusic", code: 7,
+                                  userInfo: [NSLocalizedDescriptionKey: "所选项目不是普通文件。"])
+                }
+                if let size = values.fileSize, size <= 0 {
+                    throw NSError(domain: "IHORMusic", code: 8,
+                                  userInfo: [NSLocalizedDescriptionKey: "音频文件为空，请先在「文件」App 中下载完整文件。"])
+                }
                 try FileManager.default.copyItem(at: coordinatedURL, to: destination)
+                didCopy = true
             } catch {
                 copyError = error
             }
         }
-        if let coordinationError { throw coordinationError }
-        if let copyError { throw copyError }
 
-        let asset = AVURLAsset(url: destination)
-        let isPlayable = (try? await asset.load(.isPlayable)) ?? true
-        guard isPlayable else {
+        if let coordinationError {
             try? FileManager.default.removeItem(at: destination)
-            throw NSError(domain: "IHORMusic", code: 5,
-                          userInfo: [NSLocalizedDescriptionKey: "This audio format cannot be played by iOS. Try MP3, M4A, AAC, WAV, AIFF or FLAC."])
+            throw coordinationError
+        }
+        if let copyError {
+            try? FileManager.default.removeItem(at: destination)
+            throw copyError
+        }
+        guard didCopy, FileManager.default.fileExists(atPath: destination.path) else {
+            throw NSError(domain: "IHORMusic", code: 9,
+                          userInfo: [NSLocalizedDescriptionKey: "系统未能读取所选文件。请先在「文件」App 中下载音频，再重新导入。"])
         }
 
-        // Metadata is optional: some valid audio files do not expose common metadata.
+        let asset = AVURLAsset(url: destination)
         let metadata = (try? await asset.load(.commonMetadata)) ?? []
-        let assetDuration = (try? await asset.load(.duration))
+        let assetDuration = try? await asset.load(.duration)
         let title = metadata.first(where: { $0.commonKey == .commonKeyTitle })?.stringValue
         let artist = metadata.first(where: { $0.commonKey == .commonKeyArtist })?.stringValue
         let album = metadata.first(where: { $0.commonKey == .commonKeyAlbumName })?.stringValue
         let seconds = assetDuration.map(CMTimeGetSeconds) ?? 0
+
         var artworkName: String?
         if let data = metadata.first(where: { $0.commonKey == .commonKeyArtwork })?.dataValue {
             let name = UUID().uuidString + ".art"
@@ -81,12 +112,15 @@ enum MusicLibrary {
                 artworkName = nil
             }
         }
+
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAlbum = album?.trimmingCharacters(in: .whitespacesAndNewlines)
         return ImportedTrack(
             fileName: fileName,
             title: (cleanTitle?.isEmpty == false ? cleanTitle! : sourceURL.deletingPathExtension().lastPathComponent),
-            artist: artist ?? "Unknown Artist",
-            album: album ?? "Unknown Album",
+            artist: (cleanArtist?.isEmpty == false ? cleanArtist! : "Unknown Artist"),
+            album: (cleanAlbum?.isEmpty == false ? cleanAlbum! : "Unknown Album"),
             duration: seconds.isFinite ? max(0, seconds) : 0,
             artworkFileName: artworkName
         )

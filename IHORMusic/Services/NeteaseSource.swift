@@ -357,27 +357,90 @@ actor NeteaseSource: MusicSource {
         case 801: return .waiting
         case 802: return .scanned
         case 803:
-            let finalCookie = responseCookie
-                ?? (json["cookie"] as? String)
-                ?? ((json["data"] as? [String: Any])?["cookie"] as? String)
-            guard let finalCookie, !finalCookie.isEmpty else { throw NeteaseError.invalidResponse }
+            // The QR endpoint may return MUSIC_U in the response body, Set-Cookie,
+            // or both. Merge them instead of allowing a partial header to override
+            // the actual login token.
+            let bodyCookie = cookieString(in: json)
+            guard let issuedCookie = mergedCookieStrings([responseCookie, bodyCookie]),
+                  issuedCookie.split(separator: ";").contains(where: {
+                      $0.trimmingCharacters(in: .whitespaces).hasPrefix("MUSIC_U=")
+                  }),
+                  let finalCookie = mergedCookieStrings([cookie(), issuedCookie]) else {
+                throw NeteaseError.invalidResponse
+            }
             try SecureStore.set(finalCookie, account: cookieAccount)
             return .success(cookie: finalCookie)
         default: throw NeteaseError.invalidResponse
         }
     }
 
+    private func cookieString(in json: [String: Any]) -> String? {
+        if let value = json["cookie"] as? String, !value.isEmpty { return value }
+        if let value = json["cookies"] as? [String: String], !value.isEmpty {
+            return value.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+        }
+        if let data = json["data"] as? [String: Any] {
+            if let value = data["cookie"] as? String, !value.isEmpty { return value }
+            if let value = data["cookies"] as? [String: String], !value.isEmpty {
+                return value.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            }
+        }
+        return nil
+    }
+
+    private func mergedCookieStrings(_ values: [String?]) -> String? {
+        var cookies: [String: String] = [:]
+        for value in values.compactMap({ $0 }) {
+            for component in value.split(separator: ";") {
+                let pair = component.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let separator = pair.firstIndex(of: "=") else { continue }
+                let name = String(pair[..<separator]).trimmingCharacters(in: .whitespaces)
+                let token = String(pair[pair.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty, !name.contains(" "), !token.isEmpty else { continue }
+                cookies[name] = token
+            }
+        }
+        guard !cookies.isEmpty else { return nil }
+        return cookies.keys.sorted().map { "\($0)=\(cookies[$0]!)" }.joined(separator: "; ")
+    }
+
     func validateLogin() async throws -> NeteaseAccount {
         guard let saved = cookie(), !saved.isEmpty else { throw NeteaseError.notLoggedIn }
-        let path = NeteaseAPIEndpoints.account
-        let (json, _) = try await client.eapi(path, backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-                                               parameters: [:], cookie: saved)
-        let profile = json["profile"] as? [String: Any] ?? (json["data"] as? [String: Any])?["profile"] as? [String: Any] ?? [:]
-        let account = json["account"] as? [String: Any] ?? (json["data"] as? [String: Any])?["account"] as? [String: Any] ?? [:]
-        guard let uid = (profile["userId"] as? NSNumber)?.intValue ?? (account["id"] as? NSNumber)?.intValue else {
+
+        // Prefer the standard account endpoint. If its response schema has changed,
+        // try the existing EAPI endpoint before concluding that the session is invalid.
+        do {
+            let primary = try await client.plainGet("/api/nuser/account/get", cookie: saved).0
+            if let account = parseAccount(primary) { return account }
+        } catch NeteaseError.notLoggedIn {
             throw NeteaseError.notLoggedIn
+        } catch {
+            // Fall through to the EAPI compatibility endpoint.
         }
-        return NeteaseAccount(userID: uid, nickname: profile["nickname"] as? String ?? "网易云用户")
+
+        let path = NeteaseAPIEndpoints.account
+        let fallback = try await client.eapi(path,
+            backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+            parameters: [:], cookie: saved).0
+        guard let account = parseAccount(fallback) else {
+            throw NeteaseError.invalidResponse
+        }
+        return account
+    }
+
+    private func parseAccount(_ json: [String: Any]) -> NeteaseAccount? {
+        let data = json["data"] as? [String: Any] ?? [:]
+        let profile = json["profile"] as? [String: Any] ?? data["profile"] as? [String: Any] ?? [:]
+        let account = json["account"] as? [String: Any] ?? data["account"] as? [String: Any] ?? [:]
+        let uidValue = profile["userId"] ?? profile["user_id"] ?? account["id"]
+            ?? account["userId"] ?? data["userId"] ?? json["userId"]
+        let uid = (uidValue as? NSNumber)?.intValue ?? (uidValue as? String).flatMap(Int.init)
+        guard let uid, uid > 0 else { return nil }
+        let nickname = profile["nickname"] as? String
+            ?? account["nickname"] as? String
+            ?? data["nickname"] as? String
+            ?? "网易云用户"
+        return NeteaseAccount(userID: uid, nickname: nickname)
     }
 
     func clearLogin() { SecureStore.delete(account: cookieAccount) }
@@ -510,8 +573,6 @@ final class NeteaseLoginModel: ObservableObject {
     var isLoggedIn: Bool { account != nil }
 
     func restoreSession() async {
-        UserDefaults.standard.removeObject(forKey: "neteaseGatewayURL")
-        SecureStore.delete(account: "apiToken")
         do {
             account = try await source.validateLogin()
             statusText = "已登录"
@@ -567,9 +628,16 @@ final class NeteaseLoginModel: ObservableObject {
                         qrPayload = nil
                         return
                     case .success:
-                        account = try await source.validateLogin()
-                        statusText = "登录成功"
-                        qrPayload = nil
+                        do {
+                            account = try await source.validateLogin()
+                            statusText = "登录成功"
+                            errorMessage = nil
+                            qrPayload = nil
+                        } catch {
+                            statusText = "扫码授权成功，账号信息暂时无法读取"
+                            errorMessage = "授权已完成，但读取网易云账号信息失败：(error.localizedDescription)"
+                            qrPayload = nil
+                        }
                         return
                     }
                     try await Task.sleep(for: .seconds(2.5))

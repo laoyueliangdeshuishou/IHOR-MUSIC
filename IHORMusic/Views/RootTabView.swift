@@ -237,7 +237,7 @@ struct LibraryView: View {
                     Button { importing = true } label: { Image(systemName: "plus.circle.fill").font(.title2) }
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true, onCompletion: handleImport)
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true, onCompletion: handleImport)
             .alert("Import issue", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
                 Button("OK", role: .cancel) { importError = nil }
             } message: { Text(importError ?? "") }
@@ -245,22 +245,41 @@ struct LibraryView: View {
     }
 
     private func handleImport(_ result: Result<[URL], Error>) {
-        Task { @MainActor in
-            do {
-                let urls = try result.get()
+        do {
+            let urls = try result.get()
+            guard !urls.isEmpty else {
+                importError = "没有选择文件。"
+                return
+            }
+
+            // Start security-scoped access while still inside the fileImporter callback.
+            let scopedURLs = urls.map { url in
+                (url: url, didStartAccess: url.startAccessingSecurityScopedResource())
+            }
+
+            Task { @MainActor in
+                defer {
+                    for entry in scopedURLs where entry.didStartAccess {
+                        entry.url.stopAccessingSecurityScopedResource()
+                    }
+                }
+
                 var importedTracks: [Track] = []
                 var failures: [String] = []
 
-                for url in urls {
+                for entry in scopedURLs {
                     do {
-                        let item = try await MusicLibrary.importFile(from: url)
+                        let item = try await MusicLibrary.importFile(
+                            from: entry.url,
+                            securityScopeAlreadyStarted: true
+                        )
                         let track = Track(title: item.title, artist: item.artist, album: item.album,
                                           fileName: item.fileName, duration: item.duration,
                                           artworkFileName: item.artworkFileName)
                         context.insert(track)
                         importedTracks.append(track)
                     } catch {
-                        failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                        failures.append("\(entry.url.lastPathComponent): \(error.localizedDescription)")
                     }
                 }
 
@@ -271,18 +290,21 @@ struct LibraryView: View {
                         MusicLibrary.removeFiles(for: track)
                         context.delete(track)
                     }
-                    throw error
+                    importError = "音频文件已复制，但保存音乐库失败：\(error.localizedDescription)"
+                    return
                 }
 
                 if !failures.isEmpty {
-                    let summary = importedTracks.isEmpty ? "No files were imported." : "Imported \(importedTracks.count) file(s)."
-                    importError = summary + "\n" + failures.prefix(3).joined(separator: "\n")
+                    let summary = importedTracks.isEmpty
+                        ? "没有文件成功导入。"
+                        : "成功导入 \(importedTracks.count) 个文件。"
+                    importError = summary + "\n" + failures.joined(separator: "\n")
                 } else if importedTracks.isEmpty {
-                    importError = "No audio files were selected."
+                    importError = "没有选择可导入的音频文件。"
                 }
-            } catch {
-                importError = error.localizedDescription
             }
+        } catch {
+            importError = error.localizedDescription
         }
     }
 }
@@ -525,6 +547,12 @@ struct SettingsView: View {
     @AppStorage("neteaseGatewayURL") private var gatewayURL = ""
     @State private var gatewayToken = ""
     @State private var gatewayMessage: String?
+    private var installedVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
+    }
+    private var installedBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—"
+    }
     var body: some View {
         NavigationStack {
             List {
@@ -557,9 +585,9 @@ struct SettingsView: View {
                     Text("令牌保存在 iPhone 钥匙串中，不会写入普通偏好设置。").font(.caption2).foregroundStyle(.secondary)
                 }
                 Section("About") {
-                    LabeledContent("Version", value: "1.0.0")
+                    LabeledContent("Version", value: installedVersion)
                     LabeledContent("Bundle ID", value: "com.ihor.music")
-                    LabeledContent("Build", value: "8")
+                    LabeledContent("Build", value: installedBuild)
                 }
             }
             .scrollContentBackground(.hidden).background(IHORPalette.background).navigationTitle("Settings")

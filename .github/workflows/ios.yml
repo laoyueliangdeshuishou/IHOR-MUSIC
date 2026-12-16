@@ -37,6 +37,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -archivePath build/IHORMusic.xcarchive \
             CODE_SIGNING_ALLOWED=NO \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
             archive 2>&1 | tee build/build.log
       - name: Write build diagnostics
         if: always()
@@ -75,8 +76,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="build-1.0.0.${{ github.run_number }}"
+          APP_INFO="build/IHORMusic.xcarchive/Products/Applications/IHORMusic.app/Info.plist"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_INFO")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_INFO")
+          TAG="build-${VERSION}-${BUILD}"
           gh release create "$TAG" IHOR-MUSIC.ipa \
-            --title "IHOR MUSIC 1.0.0.${{ github.run_number }}" \
+            --title "IHOR MUSIC ${VERSION} (${BUILD})" \
             --notes "Unsigned iOS IPA for manual signing and installation." \
             --target "${{ github.sha }}"
