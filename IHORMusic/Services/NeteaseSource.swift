@@ -583,36 +583,68 @@ actor NeteaseSource: MusicSource {
 
     func likedTracks() async throws -> [MusicTrack] {
         let account = try await validateLogin()
-        let (json, _) = try await client.weapi(NeteaseAPIEndpoints.likedList,
-            parameters: ["uid": account.userID], cookie: cookie())
+        var response: [String: Any]?
 
-        // Support the endpoint's top-level and nested response variants.
-        let idArrays = Self.nestedArrays(in: json, matching: ["ids", "trackIds", "songIds"])
-        let rawIDs = idArrays.first(where: { !$0.isEmpty }) ?? []
-        let ids = rawIDs.compactMap { value -> String? in
-            if let object = value as? [String: Any] {
-                let id = Self.string(object["id"] ?? object["songId"] ?? object["song_id"])
-                return id.isEmpty ? nil : id
-            }
-            let id = Self.string(value)
-            return id.isEmpty ? nil : id
+        // The native liked-list route is exposed through WeAPI on some clients
+        // and EAPI on others. Try both without logging or exposing credentials.
+        do {
+            let (json, _) = try await client.weapi("/weapi/song/like/get",
+                parameters: ["uid": account.userID], cookie: cookie())
+            response = json
+        } catch {
+            print("[NetEase] liked-list WeAPI failed: \(Self.safeDiagnostic(for: error))")
         }
-        let songArrays = Self.nestedArrays(in: json, matching: ["songs", "tracks", "data"])
-        let expandedSongs = songArrays.first(where: { !$0.isEmpty }) ?? []
+
+        var ids = response.map(Self.likedIDs(from:)) ?? []
+        if ids.isEmpty {
+            do {
+                let (json, _) = try await client.eapi("/eapi/song/like/get",
+                    backendPath: "/api/song/like/get",
+                    parameters: ["uid": account.userID], cookie: cookie())
+                response = json
+                ids = Self.likedIDs(from: json)
+            } catch {
+                print("[NetEase] liked-list EAPI fallback failed: \(Self.safeDiagnostic(for: error))")
+            }
+        }
+
         let result: [MusicTrack]
         if !ids.isEmpty {
             result = try await fetchSongDetails(ids)
-        } else if !expandedSongs.isEmpty {
-            result = expandedSongs.compactMap { $0 as? [String: Any] }
+            guard !result.isEmpty else { throw NeteaseError.invalidResponse }
+        } else if let json = response,
+                  let songs = Self.nestedArrays(in: json, matching: ["songs", "tracks", "likedSongs"])
+                    .first(where: { !$0.isEmpty }) {
+            result = songs.compactMap { $0 as? [String: Any] }
                 .map(Self.makeTrack).filter { !$0.id.isEmpty }
-        } else if !idArrays.isEmpty || !songArrays.isEmpty {
-            // An explicitly returned empty list is valid, not a parse failure.
+            guard !result.isEmpty else { throw NeteaseError.invalidResponse }
+        } else if let json = response,
+                  !Self.nestedArrays(in: json, matching: ["ids", "trackIds", "songIds", "songs", "tracks", "likedSongs"]).isEmpty {
+            // An explicitly returned empty list is valid.
             result = []
         } else {
             throw NeteaseError.invalidResponse
         }
+
         writeCache(result, key: cacheKey("liked"))
         return result
+    }
+
+    private static func likedIDs(from json: [String: Any]) -> [String] {
+        let arrays = nestedArrays(in: json, matching: ["ids", "trackIds", "songIds", "likedSongIds"])
+        let values = arrays.first(where: { !$0.isEmpty }) ?? []
+        var seen = Set<String>()
+        return values.compactMap { value -> String? in
+            let raw: Any?
+            if let object = value as? [String: Any] {
+                raw = object["id"] ?? object["songId"] ?? object["song_id"]
+            } else {
+                raw = value
+            }
+            let id = string(raw)
+            guard !id.isEmpty, seen.insert(id).inserted else { return nil }
+            return id
+        }
     }
 
     func userPlaylists() async throws -> [MusicPlaylist] {
@@ -644,8 +676,27 @@ actor NeteaseSource: MusicSource {
     }
 
     func playlistTracks(id: String) async throws -> [MusicTrack] {
-        // playlist/detail can return only a subset of embedded trackIds.
-        // Fetch the complete list through track/all in bounded pages first.
+        // playlist/detail exposes the authoritative trackIds list. Its embedded
+        // tracks array is intentionally partial on many accounts.
+        let (detailJSON, _) = try await client.weapi("/weapi/v3/playlist/detail",
+            parameters: ["id": id, "total": "true", "limit": 1000, "n": 1000, "offset": 0, "s": 0],
+            cookie: cookie())
+        let playlist = detailJSON["playlist"] as? [String: Any]
+            ?? (detailJSON["data"] as? [String: Any])?["playlist"] as? [String: Any]
+            ?? detailJSON["data"] as? [String: Any] ?? [:]
+        let rawIDs = playlist["trackIds"] as? [Any] ?? []
+        let ids = rawIDs.compactMap { value -> String? in
+            if let object = value as? [String: Any] {
+                let id = Self.string(object["id"] ?? object["songId"] ?? object["song_id"])
+                return id.isEmpty ? nil : id
+            }
+            let id = Self.string(value)
+            return id.isEmpty ? nil : id
+        }
+        let expectedCount = max(ids.count, (playlist["trackCount"] as? NSNumber)?.intValue ?? 0)
+
+        // Prefer the dedicated all-tracks endpoint, but do not mistake a short
+        // first page (sometimes just one item) for a complete playlist.
         var pagedSongs: [[String: Any]] = []
         var offset = 0
         var pagingCompleted = false
@@ -657,48 +708,46 @@ actor NeteaseSource: MusicSource {
                         URLQueryItem(name: "limit", value: String(pageSize)),
                         URLQueryItem(name: "offset", value: String(offset))
                     ], cookie: cookie())
-                guard let page = Self.nestedArrays(in: pageJSON, matching: ["songs", "tracks"]).first else {
+                guard let page = Self.nestedArrays(in: pageJSON, matching: ["songs", "tracks"])
+                    .first(where: { !$0.isEmpty }) else {
+                    pagingCompleted = true
                     break
                 }
                 let songs = page.compactMap { $0 as? [String: Any] }
+                    .filter { !Self.string($0["id"]).isEmpty }
+                guard !songs.isEmpty else {
+                    pagingCompleted = true
+                    break
+                }
                 pagedSongs.append(contentsOf: songs)
                 if songs.count < pageSize {
                     pagingCompleted = true
                     break
                 }
                 offset += songs.count
+                if expectedCount > 0 && pagedSongs.count >= expectedCount {
+                    pagingCompleted = true
+                    break
+                }
             } catch {
                 break
             }
         }
 
         var result = pagedSongs.map(Self.makeTrack).filter { !$0.id.isEmpty }
-        if !pagingCompleted || result.isEmpty {
-            let path = NeteaseAPIEndpoints.playlistDetail
-            let (json, _) = try await client.weapi("/weapi/v3/playlist/detail",
-                parameters: ["id": id, "total": "true", "limit": 1000, "n": 1000, "offset": 0, "s": 0],
-                cookie: cookie())
-            let playlist = json["playlist"] as? [String: Any]
-                ?? (json["data"] as? [String: Any])?["playlist"] as? [String: Any]
-                ?? json["data"] as? [String: Any] ?? [:]
-            let rawIDs = playlist["trackIds"] as? [Any] ?? []
-            let ids = rawIDs.compactMap { value -> String? in
-                if let object = value as? [String: Any] {
-                    let id = Self.string(object["id"] ?? object["songId"] ?? object["song_id"])
-                    return id.isEmpty ? nil : id
-                }
-                let id = Self.string(value)
-                return id.isEmpty ? nil : id
-            }
-            if !ids.isEmpty {
-                result = try await fetchSongDetails(ids)
-            } else {
-                let songs = (playlist["tracks"] as? [[String: Any]])
-                    ?? (playlist["songs"] as? [[String: Any]]) ?? []
-                result = songs.map(Self.makeTrack).filter { !$0.id.isEmpty }
-            }
-            let expected = (playlist["trackCount"] as? NSNumber)?.intValue ?? 0
-            guard !result.isEmpty || expected == 0 else { throw NeteaseError.invalidResponse }
+        let pageIsComplete = pagingCompleted &&
+            (expectedCount == 0 || result.count >= expectedCount)
+        if !pageIsComplete && !ids.isEmpty {
+            // The detail endpoint's full ID list is the reliable fallback.
+            result = try await fetchSongDetails(ids)
+        } else if result.isEmpty {
+            let embedded = (playlist["tracks"] as? [[String: Any]])
+                ?? (playlist["songs"] as? [[String: Any]]) ?? []
+            result = embedded.map(Self.makeTrack).filter { !$0.id.isEmpty }
+        }
+
+        guard expectedCount == 0 || result.count >= expectedCount else {
+            throw NeteaseError.invalidResponse
         }
         writeCache(result, key: cacheKey("playlist", id))
         return result
@@ -768,12 +817,23 @@ actor NeteaseSource: MusicSource {
             let path = NeteaseAPIEndpoints.songDetail
             let idsJSON = try JSONSerialization.data(withJSONObject: batch)
             let idsCompact = String(data: idsJSON, encoding: .utf8) ?? "[]"
-            let (json, _) = try await client.weapi("/weapi/v3/song/detail",
-                parameters: ["c": compact, "ids": idsCompact], cookie: cookie())
-            let songArrays = Self.nestedArrays(in: json, matching: ["songs"])
-            let songs = songArrays.first(where: { !$0.isEmpty }) ?? []
-            output.append(contentsOf: songs.compactMap { $0 as? [String: Any] }
-                .map(Self.makeTrack).filter { !$0.id.isEmpty })
+            var songs: [[String: Any]] = []
+            do {
+                let (json, _) = try await client.weapi("/weapi/v3/song/detail",
+                    parameters: ["c": compact, "ids": idsCompact], cookie: cookie())
+                songs = Self.nestedArrays(in: json, matching: ["songs"])
+                    .first(where: { !$0.isEmpty })?.compactMap { $0 as? [String: Any] } ?? []
+            } catch {
+                print("[NetEase] song-detail WeAPI failed: \(Self.safeDiagnostic(for: error))")
+            }
+            if songs.isEmpty {
+                let (json, _) = try await client.eapi("/eapi/v3/song/detail",
+                    backendPath: "/api/v3/song/detail",
+                    parameters: ["c": compact, "ids": idsCompact], cookie: cookie())
+                songs = Self.nestedArrays(in: json, matching: ["songs"])
+                    .first(where: { !$0.isEmpty })?.compactMap { $0 as? [String: Any] } ?? []
+            }
+            output.append(contentsOf: songs.map(Self.makeTrack).filter { !$0.id.isEmpty })
         }
         return output
     }
