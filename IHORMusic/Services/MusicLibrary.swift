@@ -29,9 +29,14 @@ enum MusicLibrary {
         return url
     }
 
-    static func importFile(from sourceURL: URL) async throws -> ImportedTrack {
-        let access = sourceURL.startAccessingSecurityScopedResource()
-        defer { if access { sourceURL.stopAccessingSecurityScopedResource() } }
+    static func importFile(
+        from sourceURL: URL,
+        securityScopeAlreadyAccessed: Bool = false
+    ) async throws -> ImportedTrack {
+        let access = securityScopeAlreadyAccessed ? false : sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if access { sourceURL.stopAccessingSecurityScopedResource() }
+        }
 
         let fileName = UUID().uuidString + "-" + sourceURL.lastPathComponent
         let destination = musicDirectory.appendingPathComponent(fileName)
@@ -42,6 +47,22 @@ enum MusicLibrary {
             if !keepImportedFile { try? FileManager.default.removeItem(at: destination) }
         }
 
+        // Ask iCloud Drive to materialize an online-only document before copying.
+        if let values = try? sourceURL.resourceValues(forKeys: [
+            .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey
+        ]), values.isUbiquitousItem == true,
+           values.ubiquitousItemDownloadingStatus != .current {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: sourceURL)
+            for _ in 0..<30 {
+                try Task.checkCancellation()
+                let status = try? sourceURL.resourceValues(
+                    forKeys: [.ubiquitousItemDownloadingStatusKey]
+                ).ubiquitousItemDownloadingStatus
+                if status == .current { break }
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+
         var coordinationError: NSError?
         var copyError: Error?
         let coordinator = NSFileCoordinator(filePresenter: nil)
@@ -49,7 +70,12 @@ enum MusicLibrary {
             do {
                 try FileManager.default.copyItem(at: coordinatedURL, to: destination)
             } catch {
-                copyError = error
+                do {
+                    let data = try Data(contentsOf: coordinatedURL, options: .mappedIfSafe)
+                    try data.write(to: destination, options: .atomic)
+                } catch {
+                    copyError = error
+                }
             }
         }
         if let coordinationError { throw coordinationError }
@@ -64,21 +90,9 @@ enum MusicLibrary {
                           userInfo: [NSLocalizedDescriptionKey: "The selected audio file is empty or unavailable."])
         }
 
+        // Import should not be blocked by incomplete or unsupported metadata.
+        // AVPlayer performs the actual playback check after the track is added.
         let asset = AVURLAsset(url: destination)
-        let isPlayable: Bool
-        do {
-            isPlayable = try await asset.load(.isPlayable)
-        } catch {
-            throw NSError(domain: "IHORMusic", code: 5,
-                          userInfo: [NSLocalizedDescriptionKey: "Unable to read this audio file. Try importing the MP3 again."])
-        }
-        guard isPlayable else {
-            try? FileManager.default.removeItem(at: destination)
-            throw NSError(domain: "IHORMusic", code: 5,
-                          userInfo: [NSLocalizedDescriptionKey: "This audio format cannot be played by iOS. Try MP3, M4A, AAC, WAV, AIFF or FLAC."])
-        }
-
-        // Metadata is optional: some valid audio files do not expose common metadata.
         let metadata = (try? await asset.load(.commonMetadata)) ?? []
         let assetDuration = (try? await asset.load(.duration))
         let title = metadata.first(where: { $0.commonKey == .commonKeyTitle })?.stringValue

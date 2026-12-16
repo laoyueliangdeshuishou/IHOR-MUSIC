@@ -81,7 +81,7 @@ jobs:
           /usr/bin/unzip -tqq "$IPA_PATH"
 
           # Validate the actual archive contents, not just the file extension or ZIP header.
-          python3 - "$IPA_PATH" <<'PY'
+          python3 - "$IPA_PATH" "1.0.1" "$GITHUB_RUN_NUMBER" <<'PY'
           import os
           import plistlib
           import re
@@ -89,6 +89,8 @@ jobs:
           import zipfile
 
           ipa_path = sys.argv[1]
+          expected_version = sys.argv[2]
+          expected_build = sys.argv[3]
           with zipfile.ZipFile(ipa_path, "r") as archive:
               bad_entry = archive.testzip()
               if bad_entry:
@@ -129,6 +131,14 @@ jobs:
               build_number = info.get("CFBundleVersion")
               if not version or not build_number:
                   raise SystemExit("Missing CFBundleShortVersionString or CFBundleVersion")
+              if version != expected_version:
+                  raise SystemExit(
+                      f"Wrong app version in IPA: expected {expected_version}, found {version}"
+                  )
+              if str(build_number) != expected_build:
+                  raise SystemExit(
+                      f"Wrong build number in IPA: expected {expected_build}, found {build_number}"
+                  )
 
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                   output.write(f"version={version}\n")
@@ -144,6 +154,8 @@ jobs:
           echo "- ZIP integrity: passed" >> "$GITHUB_STEP_SUMMARY"
           echo "- Payload/*.app/Info.plist: exactly one, valid" >> "$GITHUB_STEP_SUMMARY"
           echo "- Bundle ID and executable: validated" >> "$GITHUB_STEP_SUMMARY"
+          echo "- App version: 1.0.1" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Build number: $GITHUB_RUN_NUMBER" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:

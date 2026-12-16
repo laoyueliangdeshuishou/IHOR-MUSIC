@@ -243,7 +243,7 @@ struct LibraryView: View {
                     Button { importing = true } label: { Image(systemName: "plus.circle.fill").font(.title2) }
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true, onCompletion: handleImport)
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .flac], allowsMultipleSelection: true, onCompletion: handleImport)
             .alert("Import issue", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
                 Button("OK", role: .cancel) { importError = nil }
             } message: { Text(importError ?? "") }
@@ -251,43 +251,69 @@ struct LibraryView: View {
     }
 
     private func handleImport(_ result: Result<[URL], Error>) {
+        let urls: [URL]
+        do {
+            urls = try result.get()
+        } catch {
+            importError = error.localizedDescription
+            return
+        }
+
+        // Start security-scoped access synchronously in the document-picker callback.
+        // Keep every scope alive until copying and metadata extraction have completed.
+        let scopedURLs = urls.map { url in
+            (url: url, accessStarted: url.startAccessingSecurityScopedResource())
+        }
+
         Task { @MainActor in
-            do {
-                let urls = try result.get()
-                var importedTracks: [Track] = []
-                var failures: [String] = []
-
-                for url in urls {
-                    do {
-                        let item = try await MusicLibrary.importFile(from: url)
-                        let track = Track(title: item.title, artist: item.artist, album: item.album,
-                                          fileName: item.fileName, duration: item.duration,
-                                          artworkFileName: item.artworkFileName)
-                        context.insert(track)
-                        importedTracks.append(track)
-                    } catch {
-                        failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
-                    }
+            defer {
+                for item in scopedURLs where item.accessStarted {
+                    item.url.stopAccessingSecurityScopedResource()
                 }
+            }
 
+            var importedTracks: [Track] = []
+            var failures: [String] = []
+
+            for item in scopedURLs {
                 do {
-                    try context.save()
+                    let imported = try await MusicLibrary.importFile(
+                        from: item.url,
+                        securityScopeAlreadyAccessed: true
+                    )
+                    let track = Track(
+                        title: imported.title,
+                        artist: imported.artist,
+                        album: imported.album,
+                        fileName: imported.fileName,
+                        duration: imported.duration,
+                        artworkFileName: imported.artworkFileName
+                    )
+                    context.insert(track)
+                    importedTracks.append(track)
                 } catch {
-                    for track in importedTracks {
-                        MusicLibrary.removeFiles(for: track)
-                        context.delete(track)
-                    }
-                    throw error
+                    failures.append("\(item.url.lastPathComponent): \(error.localizedDescription)")
                 }
+            }
 
-                if !failures.isEmpty {
-                    let summary = importedTracks.isEmpty ? "No files were imported." : "Imported \(importedTracks.count) file(s)."
-                    importError = summary + "\n" + failures.prefix(3).joined(separator: "\n")
-                } else if importedTracks.isEmpty {
-                    importError = "No audio files were selected."
-                }
+            do {
+                try context.save()
             } catch {
-                importError = error.localizedDescription
+                for track in importedTracks {
+                    MusicLibrary.removeFiles(for: track)
+                    context.delete(track)
+                }
+                importError = "Files were copied, but the music library could not be saved: \(error.localizedDescription)"
+                return
+            }
+
+            if !failures.isEmpty {
+                let summary = importedTracks.isEmpty
+                    ? "No files were imported."
+                    : "Imported \(importedTracks.count) file(s)."
+                importError = summary + "\n" + failures.prefix(3).joined(separator: "\n")
+            } else if importedTracks.isEmpty {
+                importError = "No audio files were selected."
             }
         }
     }
@@ -531,6 +557,14 @@ struct SettingsView: View {
     @AppStorage("neteaseGatewayURL") private var gatewayURL = ""
     @State private var gatewayToken = ""
     @State private var gatewayMessage: String?
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
+    }
+    private var buildNumber: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—"
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -563,9 +597,9 @@ struct SettingsView: View {
                     Text("令牌保存在 iPhone 钥匙串中，不会写入普通偏好设置。").font(.caption2).foregroundStyle(.secondary)
                 }
                 Section("About") {
-                    LabeledContent("Version", value: "1.0.0")
+                    LabeledContent("Version", value: appVersion)
                     LabeledContent("Bundle ID", value: "com.ihor.music")
-                    LabeledContent("Build", value: "8")
+                    LabeledContent("Build", value: buildNumber)
                 }
             }
             .scrollContentBackground(.hidden).background(IHORPalette.background).navigationTitle("Settings")

@@ -9,6 +9,7 @@ enum NeteaseAPIEndpoints {
     static let qrKey = "/eapi/login/qrcode/unikey"
     static let qrCheck = "/eapi/login/qrcode/client/login"
     static let account = "/eapi/v1/user/info"
+    static let loginStatus = "/weapi/w/nuser/account/get"
     static let likedList = "/weapi/song/like/get"
     static let playlists = "/eapi/user/playlist"
     static let playlistDetail = "/eapi/v3/playlist/detail"
@@ -310,12 +311,45 @@ private final class NeteaseHTTPClient: @unchecked Sendable {
     }
 
     private func cookieHeader(from response: HTTPURLResponse) -> String? {
-        let headers = response.allHeaderFields.reduce(into: [String: String]()) {
-            $0[String(describing: $1.key)] = String(describing: $1.value)
+        var headers: [String: String] = [:]
+        var rawSetCookieHeaders: [String] = []
+        for (rawKey, rawValue) in response.allHeaderFields {
+            let key = String(describing: rawKey)
+            let value = String(describing: rawValue)
+            headers[key] = value
+            if key.caseInsensitiveCompare("Set-Cookie") == .orderedSame {
+                if let values = rawValue as? [String] {
+                    rawSetCookieHeaders.append(contentsOf: values)
+                } else {
+                    rawSetCookieHeaders.append(value)
+                }
+            }
         }
-        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: response.url ?? NeteaseAPIEndpoints.baseURL)
-        let value = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        return value.isEmpty ? nil : value
+
+        var values: [String: String] = [:]
+        let parsed = HTTPCookie.cookies(
+            withResponseHeaderFields: headers,
+            for: response.url ?? NeteaseAPIEndpoints.baseURL
+        )
+        for item in parsed { values[item.name] = item.value }
+
+        // Some URLSession responses expose multiple Set-Cookie values as one
+        // comma-joined string. Recover cookie pairs without mistaking Expires for a cookie.
+        let attributes: Set<String> = ["expires", "path", "domain", "max-age", "samesite", "secure", "httponly"]
+        for header in rawSetCookieHeaders {
+            for segment in header.split(separator: ",") {
+                let first = segment.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)[0]
+                let pair = first.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard pair.count == 2 else { continue }
+                let name = pair[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, !attributes.contains(name.lowercased()) else { continue }
+                values[name] = value
+            }
+        }
+
+        let result = values.keys.sorted().map { "\($0)=\(values[$0] ?? "")" }.joined(separator: "; ")
+        return result.isEmpty ? nil : result
     }
 
     private func isTransient(_ error: Error) -> Bool {
@@ -361,7 +395,7 @@ actor NeteaseSource: MusicSource {
     func createQRCode() async throws -> NeteaseQRPayload {
         let path = NeteaseAPIEndpoints.qrKey
         let backend = path.replacingOccurrences(of: "/eapi", with: "/api")
-        let (json, _) = try await client.eapi(path, backendPath: backend, parameters: ["type": 1])
+        let (json, _) = try await client.eapi(path, backendPath: backend, parameters: ["type": 3])
         guard let key = json["unikey"] as? String ?? (json["data"] as? [String: Any])?["unikey"] as? String,
               !key.isEmpty else { throw NeteaseError.invalidResponse }
         return NeteaseQRPayload(key: key, qrURL: "https://music.163.com/login?codekey=\(key)", imageData: nil)
@@ -371,7 +405,7 @@ actor NeteaseSource: MusicSource {
         let path = NeteaseAPIEndpoints.qrCheck
         let backend = path.replacingOccurrences(of: "/eapi", with: "/api")
         let (json, responseCookie) = try await client.eapi(path, backendPath: backend,
-            parameters: ["key": key, "type": 1])
+            parameters: ["key": key, "type": 3])
         let code = (json["code"] as? NSNumber)?.intValue ?? Int(json["code"] as? String ?? "") ?? 0
         switch code {
         case 800: return .expired
@@ -385,7 +419,9 @@ actor NeteaseSource: MusicSource {
                 ?? data["cookies"] as? String
             // The QR response body carries the full login token. Response headers can
             // contain only auxiliary cookies, so merge them without losing MUSIC_U.
-            guard let finalCookie = mergeCookies([cookie(), responseCookie, bodyCookie]),
+            // Never let a previously saved MUSIC_U make a new QR login appear successful.
+            // A fresh authorization must provide its own MUSIC_U token.
+            guard let finalCookie = mergeCookies([responseCookie, bodyCookie]),
                   hasMusicCookie(finalCookie) else {
                 throw NeteaseError.invalidResponse
             }
@@ -395,18 +431,49 @@ actor NeteaseSource: MusicSource {
         }
     }
 
-    func validateLogin() async throws -> NeteaseAccount {
-        guard let saved = cookie(), hasMusicCookie(saved) else { throw NeteaseError.notLoggedIn }
+    func validateLogin(cookie suppliedCookie: String? = nil) async throws -> NeteaseAccount {
+        guard let saved = suppliedCookie ?? cookie(), hasMusicCookie(saved) else {
+            throw NeteaseError.notLoggedIn
+        }
+
+        // Use the dedicated login-status endpoint first. The EAPI user-info endpoint
+        // remains as a fallback because NetEase changes availability between clients.
+        do {
+            let (status, _) = try await client.weapi(
+                NeteaseAPIEndpoints.loginStatus, parameters: [:], cookie: saved
+            )
+            if let account = Self.account(from: status) { return account }
+        } catch {
+            // Try the account endpoint below; retain the first failure for diagnostics.
+        }
+
         let path = NeteaseAPIEndpoints.account
-        let (json, _) = try await client.eapi(path, backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-                                               parameters: [:], cookie: saved)
+        let (json, _) = try await client.eapi(
+            path,
+            backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+            parameters: [:],
+            cookie: saved
+        )
+        guard let account = Self.account(from: json) else {
+            throw NeteaseError.notLoggedIn
+        }
+        return account
+    }
+
+    private static func account(from json: [String: Any]) -> NeteaseAccount? {
         let data = json["data"] as? [String: Any] ?? [:]
-        let profile = json["profile"] as? [String: Any] ?? data["profile"] as? [String: Any] ?? data
-        let account = json["account"] as? [String: Any] ?? data["account"] as? [String: Any] ?? [:]
-        let rawUserID = profile["userId"] ?? account["id"] ?? account["userId"] ?? data["userId"] ?? json["userId"]
-        let userID = (rawUserID as? NSNumber)?.intValue ?? (rawUserID as? String).flatMap { Int($0) }
-        guard let userID, userID > 0 else { throw NeteaseError.notLoggedIn }
-        let nickname = profile["nickname"] as? String ?? data["nickname"] as? String ?? "网易云用户"
+        let account = json["account"] as? [String: Any]
+            ?? data["account"] as? [String: Any] ?? [:]
+        let profile = json["profile"] as? [String: Any]
+            ?? data["profile"] as? [String: Any] ?? [:]
+        let rawUserID = profile["userId"] ?? account["id"] ?? account["userId"]
+            ?? data["userId"] ?? json["userId"]
+        let userID = (rawUserID as? NSNumber)?.intValue
+            ?? (rawUserID as? String).flatMap { Int($0) }
+        guard let userID, userID > 0 else { return nil }
+        let nickname = profile["nickname"] as? String
+            ?? data["nickname"] as? String ?? account["nickname"] as? String
+            ?? "网易云用户"
         return NeteaseAccount(userID: userID, nickname: nickname)
     }
 
@@ -596,13 +663,13 @@ final class NeteaseLoginModel: ObservableObject {
                         statusText = "二维码已过期，请刷新"
                         qrPayload = nil
                         return
-                    case .success:
+                    case .success(let authenticatedCookie):
                         statusText = "授权成功，正在验证账号…"
                         var verifiedAccount: NeteaseAccount?
                         var validationError: Error?
                         for attempt in 0..<3 {
                             do {
-                                verifiedAccount = try await source.validateLogin()
+                                verifiedAccount = try await source.validateLogin(cookie: authenticatedCookie)
                                 break
                             } catch is CancellationError {
                                 return
