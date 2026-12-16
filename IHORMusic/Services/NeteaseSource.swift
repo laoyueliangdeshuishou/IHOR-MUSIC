@@ -621,8 +621,7 @@ actor NeteaseSource: MusicSource {
         var allItems: [[String: Any]] = []
         var offset = 0
         while true {
-            let (json, _) = try await client.eapi(path,
-                backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+            let (json, _) = try await client.weapi("/weapi/user/playlist",
                 parameters: ["uid": account.userID, "limit": pageSize, "offset": offset, "includeVideo": true],
                 cookie: cookie())
             let containers = [json, json["data"] as? [String: Any] ?? [:]]
@@ -676,9 +675,9 @@ actor NeteaseSource: MusicSource {
         var result = pagedSongs.map(Self.makeTrack).filter { !$0.id.isEmpty }
         if !pagingCompleted || result.isEmpty {
             let path = NeteaseAPIEndpoints.playlistDetail
-            let (json, _) = try await client.eapi(path,
-                backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-                parameters: ["id": id, "c": "[]", "t": "-1", "n": 1000, "s": 0], cookie: cookie())
+            let (json, _) = try await client.weapi("/weapi/v3/playlist/detail",
+                parameters: ["id": id, "total": "true", "limit": 1000, "n": 1000, "offset": 0, "s": 0],
+                cookie: cookie())
             let playlist = json["playlist"] as? [String: Any]
                 ?? (json["data"] as? [String: Any])?["playlist"] as? [String: Any]
                 ?? json["data"] as? [String: Any] ?? [:]
@@ -767,14 +766,14 @@ actor NeteaseSource: MusicSource {
             let data = try JSONSerialization.data(withJSONObject: detailPayload, options: [.sortedKeys])
             let compact = String(data: data, encoding: .utf8) ?? "[]"
             let path = NeteaseAPIEndpoints.songDetail
-            let (json, _) = try await client.eapi(path,
-                backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-                parameters: ["c": compact, "rv": true], cookie: cookie())
-            let containers: [[String: Any]] = [
-                json, json["data"] as? [String: Any] ?? [:], json["result"] as? [String: Any] ?? [:]
-            ]
-            let songs = containers.compactMap { $0["songs"] as? [[String: Any]] }.first ?? []
-            output.append(contentsOf: songs.map(Self.makeTrack).filter { !$0.id.isEmpty })
+            let idsJSON = try JSONSerialization.data(withJSONObject: batch)
+            let idsCompact = String(data: idsJSON, encoding: .utf8) ?? "[]"
+            let (json, _) = try await client.weapi("/weapi/v3/song/detail",
+                parameters: ["c": compact, "ids": idsCompact], cookie: cookie())
+            let songArrays = Self.nestedArrays(in: json, matching: ["songs"])
+            let songs = songArrays.first(where: { !$0.isEmpty }) ?? []
+            output.append(contentsOf: songs.compactMap { $0 as? [String: Any] }
+                .map(Self.makeTrack).filter { !$0.id.isEmpty })
         }
         return output
     }
