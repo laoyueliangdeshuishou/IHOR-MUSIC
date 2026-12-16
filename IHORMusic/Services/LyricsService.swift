@@ -33,6 +33,11 @@ enum LyricsService {
     static func load(for track: Track) -> [LyricLine] {
         guard let name = track.lyricsFileName,
               let text = try? String(contentsOf: MusicLibrary.lyricsDirectory.appendingPathComponent(name), encoding: .utf8) else { return [] }
-        return parse(text)
+        let synced = parse(text)
+        if !synced.isEmpty { return synced }
+        return text.components(separatedBy: .newlines).enumerated().compactMap { index, line in
+            let value = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : LyricLine(id: index, time: 0, text: value)
+        }
     }
 }

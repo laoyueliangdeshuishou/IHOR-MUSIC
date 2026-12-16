@@ -21,7 +21,11 @@ A native iOS music player built with SwiftUI, AVFoundation, MediaPlayer, and Swi
 - Music, artwork, and lyric files stored locally
 
 ## Online sources
-Direct HTTP(S) streams are supported. A provider protocol is included for third-party catalog API adapters; an actual provider requires a selected service endpoint and authentication configuration.
+- Apple iTunes Search API provides music catalog metadata and store links; preview clips are not treated as full-track streams.
+- LRCLIB provides automatic synced/plain lyric matching, with manual LRC import retained as a fallback.
+- MusicBrainz is available as an auxiliary recording metadata lookup.
+- The optional Netease gateway is in `server/netease-gateway`; it adapts a separately operated NeteaseCloudMusicApi Enhanced instance. See its README for Docker deployment and security configuration.
+- Gateway stream availability depends on upstream rights, region, account entitlements and service stability. No DRM or access controls are bypassed.
 
 ## Build
 Install XcodeGen, then run:

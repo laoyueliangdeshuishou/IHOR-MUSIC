@@ -24,6 +24,7 @@ struct RootTabView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             DiscoverView().tabItem { Label("Discover", systemImage: "sparkles") }.tag(0)
+            OnlineSearchView().tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(4)
             LibraryView().tabItem { Label("Library", systemImage: "square.stack.3d.up") }.tag(1)
             PlayerHomeView().tabItem { Label("Player", systemImage: "waveform") }.tag(2)
             SettingsView().tabItem { Label("Settings", systemImage: "slider.horizontal.3") }.tag(3)
@@ -362,6 +363,7 @@ struct LyricsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
     @State private var errorMessage: String?
+    @State private var autoMatching = false
     private var lines: [LyricLine] { guard let track = player.currentTrack else { return [] }; return LyricsService.load(for: track) }
     private var activeLine: Int { lines.lastIndex(where: { $0.time <= player.progress }) ?? 0 }
 
@@ -385,7 +387,10 @@ struct LyricsSheet: View {
             .background(IHORPalette.background).navigationTitle("Lyrics").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Done") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) { Button { importing = true } label: { Image(systemName: "square.and.arrow.down") } }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { Task { await matchLyrics() } } label: { if autoMatching { ProgressView() } else { Image(systemName: "sparkles.magnifyingglass") } }.disabled(autoMatching || player.currentTrack == nil)
+                    Button { importing = true } label: { Image(systemName: "square.and.arrow.down") }
+                }
             }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText], allowsMultipleSelection: false) { result in
                 do {
@@ -397,6 +402,21 @@ struct LyricsSheet: View {
                 Button("OK", role: .cancel) { errorMessage = nil }
             } message: { Text(errorMessage ?? "") }
         }
+    }
+
+    @MainActor
+    private func matchLyrics() async {
+        guard let track = player.currentTrack else { return }
+        autoMatching = true
+        defer { autoMatching = false }
+        do {
+            if track.lyricsFileName != nil { return }
+            guard let text = try await OnlineLyricsService.fetch(title: track.title, artist: track.artist, album: track.album, duration: track.duration) else {
+                errorMessage = "没有找到匹配歌词，请尝试手动导入 LRC。"
+                return
+            }
+            track.lyricsFileName = try MusicLibrary.saveLyrics(text)
+        } catch { errorMessage = error.localizedDescription }
     }
 }
 
@@ -474,6 +494,9 @@ struct AddStreamSheet: View {
 struct SettingsView: View {
     @AppStorage("dynamicPlayerBackground") private var dynamicBackground = true
     @AppStorage("appLanguage") private var appLanguage = "system"
+    @AppStorage("neteaseGatewayURL") private var gatewayURL = ""
+    @State private var gatewayToken = ""
+    @State private var gatewayMessage: String?
     var body: some View {
         NavigationStack {
             List {
@@ -494,13 +517,28 @@ struct SettingsView: View {
                     Label("Direct HTTP(S) streams", systemImage: "link")
                     Label("Third-party provider interface", systemImage: "puzzlepiece.extension")
                 }
+                Section("网易云兼容服务") {
+                    TextField("HTTPS 服务地址", text: $gatewayURL).textInputAutocapitalization(.never).keyboardType(.URL).autocorrectionDisabled()
+                    SecureField("访问令牌", text: $gatewayToken)
+                    Button("保存服务配置") {
+                        guard gatewayURL.lowercased().hasPrefix("https://") else { gatewayMessage = "服务地址必须使用 HTTPS。"; return }
+                        guard !gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { gatewayMessage = "请输入访问令牌。"; return }
+                        do { try SecureStore.set(gatewayToken, account: "apiToken"); gatewayMessage = "服务配置已保存。" }
+                        catch { gatewayMessage = error.localizedDescription }
+                    }
+                    Text("令牌保存在 iPhone 钥匙串中，不会写入普通偏好设置。").font(.caption2).foregroundStyle(.secondary)
+                }
                 Section("About") {
                     LabeledContent("Version", value: "1.0.0")
                     LabeledContent("Bundle ID", value: "com.ihor.music")
-                    LabeledContent("Build", value: "5")
+                    LabeledContent("Build", value: "6")
                 }
             }
             .scrollContentBackground(.hidden).background(IHORPalette.background).navigationTitle("Settings")
+            .onAppear { gatewayToken = SecureStore.get(account: "apiToken") ?? "" }
+            .alert("服务配置", isPresented: Binding(get: { gatewayMessage != nil }, set: { if !$0 { gatewayMessage = nil } })) {
+                Button("好", role: .cancel) { gatewayMessage = nil }
+            } message: { Text(gatewayMessage ?? "") }
         }
     }
 }

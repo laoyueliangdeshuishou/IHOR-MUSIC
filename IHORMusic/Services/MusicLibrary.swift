@@ -69,6 +69,12 @@ enum MusicLibrary {
         )
     }
 
+    static func saveLyrics(_ text: String) throws -> String {
+        let name = UUID().uuidString + ".lrc"
+        try text.write(to: lyricsDirectory.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        return name
+    }
+
     static func importLyrics(from sourceURL: URL) throws -> String {
         let access = sourceURL.startAccessingSecurityScopedResource()
         defer { if access { sourceURL.stopAccessingSecurityScopedResource() } }
