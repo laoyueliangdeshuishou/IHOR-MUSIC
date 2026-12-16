@@ -23,129 +23,179 @@ struct NeteaseMusicView: View {
     private let source = NeteaseSource.shared
 
     var body: some View {
+        navigationContent
+    }
+
+    private var navigationContent: some View {
         NavigationStack {
-            List {
-                accountSection
-                Section {
-                    Picker("播放音质", selection: $selectedQuality) {
-                        ForEach(NeteaseQuality.allCases) { quality in
-                            Text(quality.title).tag(quality)
-                        }
-                    }
-                } header: {
-                    Text("播放设置")
-                }
-                if !searchResults.isEmpty {
-                    Section("搜索结果") {
-                        ForEach(searchResults) { track in
-                            trackRow(track)
-                        }
-                    }
-                }
-                if login.isLoggedIn {
-                    Section {
-                        Button {
-                            Task { await loadPersonalLibrary() }
-                        } label: {
-                            Label("同步我的红心歌曲", systemImage: "heart.fill")
-                        }
-                        if !liked.isEmpty {
-                            ForEach(liked) { track in trackRow(track) }
-                        }
-                    } header: {
-                        Text("我喜欢的音乐")
-                    }
-                    Section("我的歌单") {
-                        if playlists.isEmpty {
-                            Button("加载我的歌单") { Task { await loadPlaylists() } }
-                        } else {
-                            ForEach(playlists) { playlist in
-                                NavigationLink {
-                                    NeteasePlaylistDetailView(playlist: playlist, quality: selectedQuality.rawValue)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        AsyncImage(url: playlist.coverURL) { image in
-                                            image.resizable().scaledToFill()
-                                        } placeholder: {
-                                            RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.08))
-                                                .overlay(Image(systemName: "music.note.list"))
-                                        }
-                                        .frame(width: 48, height: 48)
-                                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(playlist.name).lineLimit(1)
-                                            Text("\(playlist.trackCount) 首 · \(playlist.creator)")
-                                                .font(.caption).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Section {
-                    Text("非官方接口，仅供个人自用。登录 Cookie 仅保存在本机 Keychain，不会上传到第三方服务器。歌曲可用性取决于网易云接口、账号权限、地区及版权。")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(Color(red: 0.035, green: 0.04, blue: 0.065))
-            .navigationTitle("网易云音乐")
-            .searchable(text: $keyword, prompt: "搜索歌曲或歌手")
-            .onSubmit(of: .search) { Task { await search() } }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    if isSearching || isLoadingLibrary {
-                        ProgressView()
-                    } else {
-                        Button {
-                            Task { await search() }
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
+            musicList
+        }
+        .navigationTitle("网易云音乐")
+        .searchable(text: $keyword, prompt: "搜索歌曲或歌手")
+        .onSubmit(of: .search) { Task { await search() } }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if isSearching || isLoadingLibrary {
+                    ProgressView()
+                } else {
+                    Button { Task { await search() } } label: {
+                        Image(systemName: "magnifyingglass")
                     }
                 }
             }
-            .onAppear {
-                let musicPlayer = player
-                musicPlayer.remotePlaybackRecovery = { [weak musicPlayer] failedTrack in
-                    guard let trackID = failedTrack.neteaseTrackID else { musicPlayer?.playNext(); return }
-                    Task { @MainActor in
-                        do {
-                            let refreshed = try await NeteaseSource.shared.streamURL(trackID: trackID, quality: NeteaseQuality.exhigh.rawValue)
-                            failedTrack.remoteURLString = refreshed.absoluteString
-                            musicPlayer?.play(failedTrack)
-                        } catch {
-                            musicPlayer?.skipFailedRemoteTrack()
-                        }
+        }
+        .onAppear {
+            configureRemotePlaybackRecovery()
+            Task { await login.restoreSession() }
+        }
+        .onReceive(player.$playbackErrorMessage.compactMap { $0 }) { message in
+            errorMessage = message
+        }
+        .onDisappear { login.cancelPolling() }
+        .alert("网易云音乐", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+        .sheet(isPresented: $showLyrics) {
+            NavigationStack {
+                ScrollView {
+                    Text(lyricText ?? "暂无歌词")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("歌词")
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("完成") { showLyrics = false }
                     }
                 }
-                Task { await login.restoreSession() }
             }
-            .onReceive(player.$playbackErrorMessage.compactMap { $0 }) { message in
-                errorMessage = message
-            }
-            .onDisappear { login.cancelPolling() }
-            .alert("网易云音乐", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-                Button("好", role: .cancel) { errorMessage = nil }
-            } message: {
-                Text(errorMessage ?? "")
-            }
-            .sheet(isPresented: $showLyrics) {
-                NavigationStack {
-                    ScrollView {
-                        Text(lyricText ?? "暂无歌词")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                    }
-                    .navigationTitle("歌词")
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("完成") { showLyrics = false }
-                        }
-                    }
+            .presentationDetents([.medium, .large])
+        }
+    }
+
+    private var musicList: some View {
+        List {
+            accountSection
+            playbackSection
+            searchSection
+            librarySections
+            privacySection
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color(red: 0.035, green: 0.04, blue: 0.065))
+    }
+
+    private var playbackSection: some View {
+        Section {
+            Picker("播放音质", selection: $selectedQuality) {
+                ForEach(NeteaseQuality.allCases) { quality in
+                    Text(quality.title).tag(quality)
                 }
-                .presentationDetents([.medium, .large])
+            }
+        } header: {
+            Text("播放设置")
+        }
+    }
+
+    @ViewBuilder
+    private var searchSection: some View {
+        if !searchResults.isEmpty {
+            Section("搜索结果") {
+                ForEach(searchResults) { track in
+                    trackRow(track)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var librarySections: some View {
+        if login.isLoggedIn {
+            likedSection
+            playlistsSection
+        }
+    }
+
+    private var likedSection: some View {
+        Section {
+            Button {
+                Task { await loadPersonalLibrary() }
+            } label: {
+                Label("同步我的红心歌曲", systemImage: "heart.fill")
+            }
+            ForEach(liked) { track in
+                trackRow(track)
+            }
+        } header: {
+            Text("我喜欢的音乐")
+        }
+    }
+
+    private var playlistsSection: some View {
+        Section("我的歌单") {
+            if playlists.isEmpty {
+                Button("加载我的歌单") { Task { await loadPlaylists() } }
+            } else {
+                ForEach(playlists) { playlist in
+                    playlistLink(playlist)
+                }
+            }
+        }
+    }
+
+    private func playlistLink(_ playlist: MusicPlaylist) -> some View {
+        NavigationLink {
+            NeteasePlaylistDetailView(playlist: playlist, quality: selectedQuality)
+        } label: {
+            HStack(spacing: 12) {
+                AsyncImage(url: playlist.coverURL) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    RoundedRectangle(cornerRadius: 9)
+                        .fill(.white.opacity(0.08))
+                        .overlay(Image(systemName: "music.note.list"))
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(playlist.name).lineLimit(1)
+                    Text("\(playlist.trackCount) 首 · \(playlist.creator)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var privacySection: some View {
+        Section {
+            Text("非官方接口，仅供个人自用。登录 Cookie 仅保存在本机 Keychain，不会上传到第三方服务器。歌曲可用性取决于网易云接口、账号权限、地区及版权。")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private func configureRemotePlaybackRecovery() {
+        let musicPlayer = player
+        musicPlayer.remotePlaybackRecovery = { [weak musicPlayer] failedTrack in
+            guard let trackID = failedTrack.neteaseTrackID else {
+                musicPlayer?.playNext()
+                return
+            }
+            Task { @MainActor in
+                do {
+                    let refreshed = try await NeteaseSource.shared.streamURL(
+                        trackID: trackID,
+                        quality: NeteaseQuality.exhigh.rawValue
+                    )
+                    failedTrack.remoteURLString = refreshed.absoluteString
+                    musicPlayer?.play(failedTrack)
+                } catch {
+                    musicPlayer?.skipFailedRemoteTrack()
+                }
             }
         }
     }

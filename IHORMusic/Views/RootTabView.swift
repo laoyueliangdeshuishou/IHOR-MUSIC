@@ -494,6 +494,9 @@ struct AddStreamSheet: View {
 struct SettingsView: View {
     @AppStorage("dynamicPlayerBackground") private var dynamicBackground = true
     @AppStorage("appLanguage") private var appLanguage = "system"
+    @AppStorage("neteaseGatewayURL") private var gatewayURL = ""
+    @State private var gatewayToken = ""
+    @State private var gatewayMessage: String?
     var body: some View {
         NavigationStack {
             List {
@@ -512,20 +515,30 @@ struct SettingsView: View {
                 }
                 Section("Music sources") {
                     Label("Direct HTTP(S) streams", systemImage: "link")
-                    Label("Apple iTunes previews", systemImage: "apple.logo")
-                    Label("网易云音乐（设备直连）", systemImage: "qrcode")
+                    Label("Third-party provider interface", systemImage: "puzzlepiece.extension")
                 }
-                Section("Privacy") {
-                    Text("网易云登录 Cookie 仅保存在本机 Keychain。应用不会将账号凭据上传到第三方服务器。网易云接口为非官方接口，可能随服务方调整而变化。")
-                        .font(.caption).foregroundStyle(.secondary)
+                Section("网易云兼容服务") {
+                    TextField("HTTPS 服务地址", text: $gatewayURL).textInputAutocapitalization(.never).keyboardType(.URL).autocorrectionDisabled()
+                    SecureField("访问令牌", text: $gatewayToken)
+                    Button("保存服务配置") {
+                        guard gatewayURL.lowercased().hasPrefix("https://") else { gatewayMessage = "服务地址必须使用 HTTPS。"; return }
+                        guard !gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { gatewayMessage = "请输入访问令牌。"; return }
+                        do { try SecureStore.set(gatewayToken, account: "apiToken"); gatewayMessage = "服务配置已保存。" }
+                        catch { gatewayMessage = error.localizedDescription }
+                    }
+                    Text("令牌保存在 iPhone 钥匙串中，不会写入普通偏好设置。").font(.caption2).foregroundStyle(.secondary)
                 }
                 Section("About") {
                     LabeledContent("Version", value: "1.0.0")
                     LabeledContent("Bundle ID", value: "com.ihor.music")
-                    LabeledContent("Build", value: "7")
+                    LabeledContent("Build", value: "8")
                 }
             }
             .scrollContentBackground(.hidden).background(IHORPalette.background).navigationTitle("Settings")
+            .onAppear { gatewayToken = SecureStore.get(account: "apiToken") ?? "" }
+            .alert("服务配置", isPresented: Binding(get: { gatewayMessage != nil }, set: { if !$0 { gatewayMessage = nil } })) {
+                Button("好", role: .cancel) { gatewayMessage = nil }
+            } message: { Text(gatewayMessage ?? "") }
         }
     }
 }

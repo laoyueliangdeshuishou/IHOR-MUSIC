@@ -218,7 +218,7 @@ private final class NeteaseHTTPClient: @unchecked Sendable {
         let token = csrf(from: cookie)
         payload["csrf_token"] = token
         let body = try NeteaseCrypto.weapi(payload)
-        return try await send(path: "(path)?csrf_token=(token)", body: body, cookie: cookie, decryptResponse: false)
+        return try await send(path: "\(path)?csrf_token=\(token)", body: body, cookie: cookie, decryptResponse: false)
     }
 
     func plainPost(_ path: String, parameters: [String: String], cookie: String? = nil) async throws -> ([String: Any], String?) {
@@ -357,9 +357,12 @@ actor NeteaseSource: MusicSource {
         case 801: return .waiting
         case 802: return .scanned
         case 803:
-            guard let responseCookie, !responseCookie.isEmpty else { throw NeteaseError.invalidResponse }
-            try SecureStore.set(responseCookie, account: cookieAccount)
-            return .success(cookie: responseCookie)
+            let finalCookie = responseCookie
+                ?? (json["cookie"] as? String)
+                ?? ((json["data"] as? [String: Any])?["cookie"] as? String)
+            guard let finalCookie, !finalCookie.isEmpty else { throw NeteaseError.invalidResponse }
+            try SecureStore.set(finalCookie, account: cookieAccount)
+            return .success(cookie: finalCookie)
         default: throw NeteaseError.invalidResponse
         }
     }
@@ -397,15 +400,37 @@ actor NeteaseSource: MusicSource {
     func userPlaylists() async throws -> [MusicPlaylist] {
         let account = try await validateLogin()
         let path = NeteaseAPIEndpoints.playlists
-        let (json, _) = try await client.eapi(path, backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-            parameters: ["uid": account.userID, "limit": pageSize, "offset": 0, "includeVideo": true], cookie: cookie())
-        let items = json["playlist"] as? [[String: Any]] ?? []
-        return items.map { item in
+        var allItems: [[String: Any]] = []
+        var offset = 0
+
+        while true {
+            let (json, _) = try await client.eapi(
+                path,
+                backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+                parameters: [
+                    "uid": account.userID,
+                    "limit": pageSize,
+                    "offset": offset,
+                    "includeVideo": true
+                ],
+                cookie: cookie()
+            )
+            let page = json["playlist"] as? [[String: Any]] ?? []
+            allItems.append(contentsOf: page)
+            if page.count < pageSize { break }
+            offset += page.count
+        }
+
+        return allItems.map { item in
             let cover = item["coverImgUrl"] as? String
             let creator = (item["creator"] as? [String: Any])?["nickname"] as? String ?? ""
-            return MusicPlaylist(id: Self.string(item["id"]), name: item["name"] as? String ?? "未命名歌单",
-                coverURL: cover.flatMap(URL.init(string:)), trackCount: (item["trackCount"] as? NSNumber)?.intValue ?? 0,
-                creator: creator)
+            return MusicPlaylist(
+                id: Self.string(item["id"]),
+                name: item["name"] as? String ?? "未命名歌单",
+                coverURL: cover.flatMap(URL.init(string:)),
+                trackCount: (item["trackCount"] as? NSNumber)?.intValue ?? 0,
+                creator: creator
+            )
         }
     }
 
@@ -490,10 +515,15 @@ final class NeteaseLoginModel: ObservableObject {
         do {
             account = try await source.validateLogin()
             statusText = "已登录"
-        } catch {
+            errorMessage = nil
+        } catch NeteaseError.notLoggedIn {
             await source.clearLogin()
             account = nil
-            statusText = "尚未登录"
+            statusText = "登录已失效，请重新扫码"
+        } catch {
+            account = nil
+            statusText = "暂时无法验证登录状态"
+            errorMessage = error.localizedDescription
         }
     }
 
