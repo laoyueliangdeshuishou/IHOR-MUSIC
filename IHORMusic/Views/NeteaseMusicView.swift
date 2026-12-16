@@ -300,14 +300,14 @@ struct NeteaseMusicView: View {
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
         do { liked = try await source.likedTracks() }
-        catch { if liked.isEmpty { errorMessage = error.localizedDescription } }
+        catch { errorMessage = error.localizedDescription }
     }
 
     private func loadPlaylists() async {
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
         do { playlists = try await source.userPlaylists() }
-        catch { if playlists.isEmpty { errorMessage = error.localizedDescription } }
+        catch { errorMessage = error.localizedDescription }
     }
 
     @ViewBuilder
@@ -458,7 +458,7 @@ struct NeteasePlaylistDetailView: View {
         isLoading = true
         defer { isLoading = false }
         do { tracks = try await source.playlistTracks(id: playlist.id) }
-        catch { if tracks.isEmpty { errorMessage = error.localizedDescription } }
+        catch { errorMessage = error.localizedDescription }
     }
 
     private func showLyrics(_ track: MusicTrack) async {
