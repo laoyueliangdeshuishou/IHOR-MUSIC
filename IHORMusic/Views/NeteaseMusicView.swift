@@ -189,7 +189,7 @@ struct NeteaseMusicView: View {
         musicPlayer.remoteTrackResolver = { track in
             guard let trackID = track.neteaseTrackID else { throw NeteaseError.missingStream }
             return try await NeteaseSource.shared.streamURL(
-                trackID: trackID, quality: NeteaseQuality.exhigh.rawValue
+                trackID: trackID, quality: selectedQuality.rawValue
             )
         }
         musicPlayer.remotePlaybackRecovery = { [weak musicPlayer] failedTrack in
