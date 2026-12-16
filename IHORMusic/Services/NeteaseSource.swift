@@ -585,34 +585,32 @@ actor NeteaseSource: MusicSource {
         let account = try await validateLogin()
         let (json, _) = try await client.weapi(NeteaseAPIEndpoints.likedList,
             parameters: ["uid": account.userID], cookie: cookie())
-        let containers: [[String: Any]] = [
-            json, json["data"] as? [String: Any] ?? [:],
-            json["result"] as? [String: Any] ?? [:], json["playlist"] as? [String: Any] ?? [:]
-        ]
-        var ids: [String] = []
-        for container in containers {
-            if let values = container["ids"] as? [Any] {
-                ids = values.compactMap { value in
-                    if let number = value as? NSNumber { return number.stringValue }
-                    if let string = value as? String, !string.isEmpty { return string }
-                    if let object = value as? [String: Any] {
-                        let raw = object["id"] ?? object["songId"] ?? object["song_id"]
-                        if let number = raw as? NSNumber { return number.stringValue }
-                        if let string = raw as? String, !string.isEmpty { return string }
-                    }
-                    return nil
-                }
-                if !ids.isEmpty { break }
+
+        // Support the endpoint's top-level and nested response variants.
+        let idArrays = Self.nestedArrays(in: json, matching: ["ids", "trackIds", "songIds"])
+        let rawIDs = idArrays.first(where: { !$0.isEmpty }) ?? []
+        let ids = rawIDs.compactMap { value -> String? in
+            if let object = value as? [String: Any] {
+                let id = Self.string(object["id"] ?? object["songId"] ?? object["song_id"])
+                return id.isEmpty ? nil : id
             }
+            let id = Self.string(value)
+            return id.isEmpty ? nil : id
         }
-        let directSongs = containers.compactMap { container -> [[String: Any]]? in
-            (container["songs"] as? [[String: Any]]) ?? (container["data"] as? [[String: Any]])
-        }.first
+        let songArrays = Self.nestedArrays(in: json, matching: ["songs", "tracks"])
+        let expandedSongs = songArrays.first(where: { !$0.isEmpty }) ?? []
         let result: [MusicTrack]
-        if !ids.isEmpty { result = try await fetchSongDetails(ids) }
-        else if let directSongs, !directSongs.isEmpty {
-            result = directSongs.map(Self.makeTrack).filter { !$0.id.isEmpty }
-        } else { throw NeteaseError.invalidResponse }
+        if !ids.isEmpty {
+            result = try await fetchSongDetails(ids)
+        } else if !expandedSongs.isEmpty {
+            result = expandedSongs.compactMap { $0 as? [String: Any] }
+                .map(Self.makeTrack).filter { !$0.id.isEmpty }
+        } else if !idArrays.isEmpty || !songArrays.isEmpty {
+            // An explicitly returned empty list is valid, not a parse failure.
+            result = []
+        } else {
+            throw NeteaseError.invalidResponse
+        }
         writeCache(result, key: cacheKey("liked"))
         return result
     }
@@ -647,31 +645,59 @@ actor NeteaseSource: MusicSource {
     }
 
     func playlistTracks(id: String) async throws -> [MusicTrack] {
-        let path = NeteaseAPIEndpoints.playlistDetail
-        let (json, _) = try await client.eapi(path,
-            backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
-            parameters: ["id": id, "c": "[]", "t": "-1", "n": pageSize, "s": 0], cookie: cookie())
-        let playlist = json["playlist"] as? [String: Any]
-            ?? (json["data"] as? [String: Any])?["playlist"] as? [String: Any]
-            ?? json["data"] as? [String: Any] ?? [:]
-        let rawIDs = playlist["trackIds"] as? [Any] ?? []
-        let ids = rawIDs.compactMap { value -> String? in
-            if let object = value as? [String: Any] {
-                let id = Self.string(object["id"] ?? object["songId"] ?? object["song_id"])
+        // playlist/detail can return only a subset of embedded trackIds.
+        // Fetch the complete list through track/all in bounded pages first.
+        var pagedSongs: [[String: Any]] = []
+        var offset = 0
+        var pagingWorked = false
+        for _ in 0..<100 {
+            do {
+                let (pageJSON, _) = try await client.plainGet("/api/playlist/track/all",
+                    query: [
+                        URLQueryItem(name: "id", value: id),
+                        URLQueryItem(name: "limit", value: String(pageSize)),
+                        URLQueryItem(name: "offset", value: String(offset))
+                    ], cookie: cookie())
+                guard let page = Self.nestedArrays(in: pageJSON, matching: ["songs", "tracks"]).first else {
+                    break
+                }
+                pagingWorked = true
+                let songs = page.compactMap { $0 as? [String: Any] }
+                pagedSongs.append(contentsOf: songs)
+                if songs.count < pageSize { break }
+                offset += songs.count
+            } catch {
+                break
+            }
+        }
+
+        var result = pagedSongs.map(Self.makeTrack).filter { !$0.id.isEmpty }
+        if !pagingWorked || result.isEmpty {
+            let path = NeteaseAPIEndpoints.playlistDetail
+            let (json, _) = try await client.eapi(path,
+                backendPath: path.replacingOccurrences(of: "/eapi", with: "/api"),
+                parameters: ["id": id, "c": "[]", "t": "-1", "n": 1000, "s": 0], cookie: cookie())
+            let playlist = json["playlist"] as? [String: Any]
+                ?? (json["data"] as? [String: Any])?["playlist"] as? [String: Any]
+                ?? json["data"] as? [String: Any] ?? [:]
+            let rawIDs = playlist["trackIds"] as? [Any] ?? []
+            let ids = rawIDs.compactMap { value -> String? in
+                if let object = value as? [String: Any] {
+                    let id = Self.string(object["id"] ?? object["songId"] ?? object["song_id"])
+                    return id.isEmpty ? nil : id
+                }
+                let id = Self.string(value)
                 return id.isEmpty ? nil : id
             }
-            let id = Self.string(value)
-            return id.isEmpty ? nil : id
-        }
-        let result: [MusicTrack]
-        if !ids.isEmpty { result = try await fetchSongDetails(ids) }
-        else {
-            let songs = (playlist["tracks"] as? [[String: Any]])
-                ?? (playlist["songs"] as? [[String: Any]]) ?? []
-            result = songs.map(Self.makeTrack).filter { !$0.id.isEmpty }
-        }
-        guard !result.isEmpty || (playlist["trackCount"] as? NSNumber)?.intValue == 0 else {
-            throw NeteaseError.invalidResponse
+            if !ids.isEmpty {
+                result = try await fetchSongDetails(ids)
+            } else {
+                let songs = (playlist["tracks"] as? [[String: Any]])
+                    ?? (playlist["songs"] as? [[String: Any]]) ?? []
+                result = songs.map(Self.makeTrack).filter { !$0.id.isEmpty }
+            }
+            let expected = (playlist["trackCount"] as? NSNumber)?.intValue ?? 0
+            guard !result.isEmpty || expected == 0 else { throw NeteaseError.invalidResponse }
         }
         writeCache(result, key: cacheKey("playlist", id))
         return result
@@ -749,6 +775,23 @@ actor NeteaseSource: MusicSource {
             output.append(contentsOf: songs.map(Self.makeTrack).filter { !$0.id.isEmpty })
         }
         return output
+    }
+
+    private static func nestedArrays(in object: Any, matching keys: Set<String>) -> [[Any]] {
+        var found: [[Any]] = []
+        if let dictionary = object as? [String: Any] {
+            for (key, value) in dictionary {
+                if keys.contains(key), let array = value as? [Any] {
+                    found.append(array)
+                }
+                found.append(contentsOf: nestedArrays(in: value, matching: keys))
+            }
+        } else if let array = object as? [Any] {
+            for value in array {
+                found.append(contentsOf: nestedArrays(in: value, matching: keys))
+            }
+        }
+        return found
     }
 
     private static func makeTrack(_ item: [String: Any]) -> MusicTrack {
