@@ -597,7 +597,7 @@ actor NeteaseSource: MusicSource {
             let id = Self.string(value)
             return id.isEmpty ? nil : id
         }
-        let songArrays = Self.nestedArrays(in: json, matching: ["songs", "tracks"])
+        let songArrays = Self.nestedArrays(in: json, matching: ["songs", "tracks", "data"])
         let expandedSongs = songArrays.first(where: { !$0.isEmpty }) ?? []
         let result: [MusicTrack]
         if !ids.isEmpty {
