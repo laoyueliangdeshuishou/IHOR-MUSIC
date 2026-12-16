@@ -36,6 +36,7 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -archivePath build/IHORMusic.xcarchive \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
             CODE_SIGNING_ALLOWED=NO \
             archive 2>&1 | tee build/build.log
       - name: Write build diagnostics
@@ -56,14 +57,93 @@ jobs:
       - name: Fail if Xcode archive failed
         if: steps.build.outcome == 'failure'
         run: exit 1
-      - name: Package IPA
+      - name: Package and validate IPA
+        id: package
+        shell: bash
         run: |
-          mkdir -p build/ipa/Payload
-          cp -R build/IHORMusic.xcarchive/Products/Applications/IHORMusic.app build/ipa/Payload/
-          cd build/ipa
-          /usr/bin/zip -qry ../../IHOR-MUSIC.ipa Payload
-          cd ../..
-          test -s IHOR-MUSIC.ipa
+          set -euo pipefail
+
+          APP_PATH="build/IHORMusic.xcarchive/Products/Applications/IHORMusic.app"
+          IPA_STAGE="$GITHUB_WORKSPACE/build/ipa"
+          IPA_PATH="$GITHUB_WORKSPACE/IHOR-MUSIC.ipa"
+
+          test -d "$APP_PATH"
+          test -s "$APP_PATH/Info.plist"
+          rm -rf "$IPA_STAGE" "$IPA_PATH"
+          mkdir -p "$IPA_STAGE/Payload"
+
+          APP_NAME="$(basename "$APP_PATH")"
+          /usr/bin/ditto "$APP_PATH" "$IPA_STAGE/Payload/$APP_NAME"
+
+          # Create a PKZip archive while explicitly retaining the Payload directory.
+          /usr/bin/ditto -c -k --keepParent "$IPA_STAGE/Payload" "$IPA_PATH"
+          test -s "$IPA_PATH"
+          /usr/bin/unzip -tqq "$IPA_PATH"
+
+          # Validate the actual archive contents, not just the file extension or ZIP header.
+          python3 - "$IPA_PATH" <<'PY'
+          import os
+          import plistlib
+          import re
+          import sys
+          import zipfile
+
+          ipa_path = sys.argv[1]
+          with zipfile.ZipFile(ipa_path, "r") as archive:
+              bad_entry = archive.testzip()
+              if bad_entry:
+                  raise SystemExit(f"IPA ZIP integrity check failed at: {bad_entry}")
+
+              names = [name for name in archive.namelist() if name and not name.endswith("/")]
+              roots = {name.split("/", 1)[0] for name in names}
+              if roots != {"Payload"}:
+                  raise SystemExit(f"Unexpected IPA root entries: {sorted(roots)}")
+
+              info_paths = [
+                  name for name in names
+                  if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", name)
+              ]
+              if len(info_paths) != 1:
+                  raise SystemExit(
+                      "Expected exactly one shallow Payload/*.app/Info.plist; "
+                      f"found {len(info_paths)}: {info_paths}"
+                  )
+
+              info_path = info_paths[0]
+              info = plistlib.loads(archive.read(info_path))
+              bundle_id = info.get("CFBundleIdentifier")
+              executable = info.get("CFBundleExecutable")
+              package_type = info.get("CFBundlePackageType")
+              if bundle_id != "com.ihor.music":
+                  raise SystemExit(f"Unexpected CFBundleIdentifier: {bundle_id!r}")
+              if package_type != "APPL":
+                  raise SystemExit(f"Unexpected CFBundlePackageType: {package_type!r}")
+              if not executable or "/" in executable:
+                  raise SystemExit(f"Invalid CFBundleExecutable: {executable!r}")
+
+              executable_path = info_path.rsplit("/", 1)[0] + "/" + executable
+              if executable_path not in names or not archive.read(executable_path):
+                  raise SystemExit(f"Missing or empty app executable: {executable_path}")
+
+              version = info.get("CFBundleShortVersionString")
+              build_number = info.get("CFBundleVersion")
+              if not version or not build_number:
+                  raise SystemExit("Missing CFBundleShortVersionString or CFBundleVersion")
+
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"version={version}\n")
+                  output.write(f"build_number={build_number}\n")
+
+              print(f"IPA validation passed: {info_path}")
+              print(f"Bundle ID: {bundle_id}")
+              print(f"Executable: {executable_path}")
+              print(f"Version: {version} ({build_number})")
+          PY
+
+          echo "### IPA validation" >> "$GITHUB_STEP_SUMMARY"
+          echo "- ZIP integrity: passed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Payload/*.app/Info.plist: exactly one, valid" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Bundle ID and executable: validated" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
@@ -74,9 +154,11 @@ jobs:
       - name: Publish IPA release
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ steps.package.outputs.version }}
+          APP_BUILD: ${{ steps.package.outputs.build_number }}
         run: |
-          TAG="build-1.0.0.${{ github.run_number }}"
+          TAG="build-${APP_VERSION}-${APP_BUILD}"
           gh release create "$TAG" IHOR-MUSIC.ipa \
-            --title "IHOR MUSIC 1.0.0.${{ github.run_number }}" \
-            --notes "Unsigned iOS IPA for manual signing and installation." \
+            --title "IHOR MUSIC ${APP_VERSION} (${APP_BUILD})" \
+            --notes "Unsigned iOS IPA. Package structure and app metadata were validated before release." \
             --target "${{ github.sha }}"
