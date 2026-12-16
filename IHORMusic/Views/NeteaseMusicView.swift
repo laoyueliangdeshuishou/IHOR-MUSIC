@@ -135,7 +135,7 @@ struct NeteaseMusicView: View {
                 Label("同步我的红心歌曲", systemImage: "heart.fill")
             }
             ForEach(liked) { track in
-                trackRow(track)
+                trackRow(track, in: liked)
             }
         } header: {
             Text("我喜欢的音乐")
@@ -186,6 +186,12 @@ struct NeteaseMusicView: View {
 
     private func configureRemotePlaybackRecovery() {
         let musicPlayer = player
+        musicPlayer.remoteTrackResolver = { track in
+            guard let trackID = track.neteaseTrackID else { throw NeteaseError.missingStream }
+            return try await NeteaseSource.shared.streamURL(
+                trackID: trackID, quality: NeteaseQuality.exhigh.rawValue
+            )
+        }
         musicPlayer.remotePlaybackRecovery = { [weak musicPlayer] failedTrack in
             guard let trackID = failedTrack.neteaseTrackID else {
                 musicPlayer?.playNext()
@@ -305,7 +311,7 @@ struct NeteaseMusicView: View {
     }
 
     @ViewBuilder
-    private func trackRow(_ track: MusicTrack) -> some View {
+    private func trackRow(_ track: MusicTrack, in collection: [MusicTrack]) -> some View {
         HStack(spacing: 12) {
             AsyncImage(url: track.artworkURL) { image in
                 image.resizable().scaledToFill()
@@ -326,7 +332,7 @@ struct NeteaseMusicView: View {
                 Image(systemName: "quote.bubble").foregroundStyle(.secondary)
             }
             Button {
-                Task { await play(track) }
+                Task { await play(track, in: collection) }
             } label: {
                 Image(systemName: "play.circle.fill").font(.title2)
             }
@@ -343,7 +349,7 @@ struct NeteaseMusicView: View {
         }
     }
 
-    private func play(_ track: MusicTrack) async {
+    private func play(_ track: MusicTrack, in collection: [MusicTrack]) async {
         do {
             let url = try await source.streamURL(trackID: track.id, quality: selectedQuality.rawValue)
             let artworkName = await MusicLibrary.cacheArtwork(from: track.artworkURL)
@@ -351,7 +357,13 @@ struct NeteaseMusicView: View {
                              fileName: "", duration: track.duration, remoteURLString: url.absoluteString,
                              artworkFileName: artworkName, neteaseTrackID: track.id)
             context.insert(item)
-            player.play(item)
+            var queue = collection.map { entry in
+                Track(title: entry.title, artist: entry.artist, album: entry.album,
+                      fileName: "", duration: entry.duration, neteaseTrackID: entry.id)
+            }
+            let selectedIndex = collection.firstIndex(where: { $0.id == track.id }) ?? 0
+            if queue.indices.contains(selectedIndex) { queue[selectedIndex] = item }
+            player.replaceQueue(with: queue.isEmpty ? [item] : queue, startingAt: selectedIndex)
             if let text = try? await source.lyrics(trackID: track.id) {
                 item.lyricsFileName = try? MusicLibrary.saveLyrics(text)
                 lyricText = text
@@ -410,7 +422,7 @@ struct NeteasePlaylistDetailView: View {
                         Task { await showLyrics(track) }
                     } label: { Image(systemName: "quote.bubble") }
                     Button {
-                        Task { await play(track) }
+                        Task { await play(track, in: tracks) }
                     } label: { Image(systemName: "play.circle.fill").font(.title2) }
                 }
             }
@@ -455,7 +467,7 @@ struct NeteasePlaylistDetailView: View {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    private func play(_ track: MusicTrack) async {
+    private func play(_ track: MusicTrack, in collection: [MusicTrack]) async {
         do {
             let url = try await source.streamURL(trackID: track.id, quality: quality.rawValue)
             let artworkName = await MusicLibrary.cacheArtwork(from: track.artworkURL)
@@ -463,7 +475,13 @@ struct NeteasePlaylistDetailView: View {
                              fileName: "", duration: track.duration, remoteURLString: url.absoluteString,
                              artworkFileName: artworkName, neteaseTrackID: track.id)
             context.insert(item)
-            player.play(item)
+            var queue = collection.map { entry in
+                Track(title: entry.title, artist: entry.artist, album: entry.album,
+                      fileName: "", duration: entry.duration, neteaseTrackID: entry.id)
+            }
+            let selectedIndex = collection.firstIndex(where: { $0.id == track.id }) ?? 0
+            if queue.indices.contains(selectedIndex) { queue[selectedIndex] = item }
+            player.replaceQueue(with: queue.isEmpty ? [item] : queue, startingAt: selectedIndex)
             if let text = try? await source.lyrics(trackID: track.id) {
                 item.lyricsFileName = try? MusicLibrary.saveLyrics(text)
             }
