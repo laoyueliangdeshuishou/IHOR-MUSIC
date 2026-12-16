@@ -113,7 +113,7 @@ struct NeteaseMusicView: View {
         if !searchResults.isEmpty {
             Section("搜索结果") {
                 ForEach(searchResults) { track in
-                    trackRow(track)
+                    trackRow(track, in: searchResults)
                 }
             }
         }
